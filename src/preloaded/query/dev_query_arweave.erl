@@ -122,6 +122,8 @@
 %% chunk: signature, owner, target, anchor and tags, which ANS-104 caps at
 %% 4 KiB.
 -define(ITEM_PROBE_LENGTH, 8192).
+%% @doc Persistent-term slot for the memoized sorted-height catalogue.
+-define(BLOCK_HEIGHTS_MEMO_KEY, {?MODULE, block_heights_catalogue}).
 %% @doc The arguments that are supported by the Arweave GraphQL API.
 -define(SUPPORTED_QUERY_ARGS,
     [
@@ -680,7 +682,7 @@ resolve_match_block(Match = #{ <<"offset">> := Offset }, Opts)
             QueryOpts = case maps:is_key(<<"query-block-heights">>, Opts) of
                 true -> Opts;
                 false -> Opts#{ <<"query-block-heights">> =>
-                    list_to_tuple(lists:sort(cached_block_heights(Opts))) }
+                    memoized_block_heights(Opts) }
             end,
             Sorted = maps:get(<<"query-block-heights">>, QueryOpts),
             Result = case block_at_offset(Match, Sorted, 1, tuple_size(Sorted), QueryOpts) of
@@ -1009,6 +1011,30 @@ latest_cached_block(Opts) ->
 %% @doc List block heights already available in the Arweave pseudo-path cache.
 cached_block_heights(Opts) ->
     hb_util:ok(hb_ao:resolve(<<"~arweave@2.9/block-heights">>, Opts)).
+
+%% @doc Sorted cached block heights (1-indexed tuple) for the sub-floor offset
+%% search, memoized per store and rebuilt only when a block is cached.
+memoized_block_heights(Opts) ->
+    case hb_opts:get(query_arweave_memoize_block_heights, true, Opts) of
+        false -> build_block_heights(Opts);
+        _ ->
+            Store = hb_opts:get(arweave_block_store,
+                hb_opts:get(store, [], Opts), Opts),
+            Generation = hb_arweave_block_gen:generation(),
+            Memo = persistent_term:get(?BLOCK_HEIGHTS_MEMO_KEY, #{}),
+            case Memo of
+                #{ Store := {Generation, Heights} } -> Heights;
+                _ ->
+                    Heights = build_block_heights(Opts),
+                    persistent_term:put(?BLOCK_HEIGHTS_MEMO_KEY,
+                        Memo#{ Store => {Generation, Heights} }),
+                    Heights
+            end
+    end.
+
+%% @doc Build the sorted-height tuple from the cache.
+build_block_heights(Opts) ->
+    list_to_tuple(lists:sort(cached_block_heights(Opts))).
 
 %%% Index-served pages
 

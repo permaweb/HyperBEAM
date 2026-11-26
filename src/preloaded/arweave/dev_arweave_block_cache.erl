@@ -86,7 +86,9 @@ write(Block, Ref, RawOpts) ->
     % Link the block height pseudo-path to the message.
     case Ref of
         <<"hash/", _/binary>> -> ok;
-        _ -> hb_cache:link(MsgID, path(Height, Opts), Opts)
+        _ ->
+            hb_cache:link(MsgID, path(Height, Opts), Opts),
+            hb_arweave_block_gen:bump()
     end,
     ?event(arweave_cache, {wrote_block, {height, Height}, {message_id, MsgID}}),
     {ok, MsgID}.
