@@ -316,10 +316,20 @@ sign(Message, Opts) ->
 
 %% @doc Commit the HTTP path when sending a control to a selected paid peer.
 sign_control(Peer, Path, Message, Opts) ->
-    Peers = hb_opts:get(tunnel_paid_peers, [], Opts),
-    case lists:member(Peer, hb_util:message_to_ordered_list(Peers, Opts)) of
+    case lists:member(Peer, paid_peers(Opts)) of
         true -> sign(Message#{ <<"path">> => Path }, Opts);
         false -> sign(Message, Opts)
+    end.
+
+%% @doc The `tunnel-paid-peers' list. A value that is not a list, or a message
+%% that is not an ordered list, lists no peer, so the worker keeps registering.
+paid_peers(Opts) ->
+    case hb_opts:get(tunnel_paid_peers, [], Opts) of
+        Peers when is_list(Peers); is_map(Peers) ->
+            try hb_util:message_to_ordered_list(Peers, Opts)
+            catch _:_ -> []
+            end;
+        _ -> []
     end.
 
 %% @doc If the only commitments of a reply sign its hashpath, add its unsigned
@@ -791,6 +801,19 @@ own_address_test() ->
             Opts
         )
     ).
+
+paid_peers_test() ->
+    Peer = <<"https://relay.example">>,
+    Peers = fun(Value) -> paid_peers(#{ <<"tunnel-paid-peers">> => Value }) end,
+    ?assertEqual([], paid_peers(#{})),
+    ?assertEqual([Peer], Peers([Peer])),
+    ?assertEqual([Peer], Peers(#{ <<"1">> => Peer })),
+    ?assertEqual([], Peers(Peer)),
+    ?assertEqual([], Peers(true)),
+    ?assertEqual([], Peers(#{ <<"peer">> => Peer })),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"tunnel-paid-peers">> => Peer },
+    Signed = sign_control(Peer, <<"/~tunnel@1.0/register">>, #{ <<"a">> => <<"b">> }, Opts),
+    ?assertEqual(none, maps:get(<<"path">>, Signed, none)).
 
 register_timeout_test() ->
     Limited = #{ <<"tunnel-register-timeout">> => 1_000 },
