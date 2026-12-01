@@ -15,6 +15,8 @@
 %%% requests and workers for this node. For peer URLs listed in the origin's
 %%% `tunnel-paid-peers' option (default []), the worker signs the path of its
 %%% register and response requests so the broker can attribute their cost.
+%%% A broker refuses a register or response whose request gives an `address'
+%%% other than its signer's.
 %%%
 %%% Application messages are loaded at their source and carried unchanged
 %%% inside signed envelopes. A response is the message that the origin's HTTP
@@ -49,6 +51,7 @@ register(_Base, Req, Opts) ->
         true ?=
             Address =:= hb_maps:get(<<"address">>, Control, none, Opts) orelse
                 denied(),
+        ok ?= own_address(Address, Req, Opts),
         wait(Address, Control, Opts)
     end.
 
@@ -81,6 +84,7 @@ response(_Base, Req, Opts) ->
                 [<<"tunnel-request-id">>, <<"result-status">>, <<"response">>],
                 Opts
             ),
+        ok ?= own_address(Address, Req, Opts),
         ID = hb_maps:get(<<"tunnel-request-id">>, Control, none, Opts),
         Response = hb_maps:get(<<"response">>, Control, none, Opts),
         {ok, accepted} ?=
@@ -234,6 +238,27 @@ connect_control(Base, Req, Opts) ->
                 {ok, Signer, Control}
             end;
         _ -> {ok, none, hb_maps:merge(Base, Req, Opts)}
+    end.
+
+%% @doc Refuse a control whose request gives an `address' other than its
+%% signer's, signed or not. Request hooks that price or exempt a control by its
+%% `address', such as `p4@1.0' route templates, read the request as it arrived.
+own_address(Signer, Req, Opts) ->
+    Given =
+        [
+            Address
+        ||
+            Msg <- [Req, hb_private:get(<<"http-request">>, Req, Req, Opts)],
+            Address <- [hb_maps:get(<<"address">>, Msg, none, Opts)],
+            Address =/= none
+        ],
+    case lists:all(fun(Address) -> Address =:= Signer end, Given) of
+        true -> ok;
+        false ->
+            {error, #{
+                <<"status">> => 403,
+                <<"body">> => <<"A tunnel control's address must be its signer's.">>
+            }}
     end.
 
 %% @doc Select a signed envelope covering all required controls. Unsigned
@@ -729,5 +754,32 @@ paid_peer_control_paths_test() ->
             )
         end,
         [<<"/~tunnel@1.0/register">>, <<"/~tunnel@1.0/response">>]
+    ).
+
+own_address_test() ->
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new() },
+    Signer = hb_opts:address(Opts),
+    Other = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Control = #{ <<"tunnel-request-id">> => <<"1">> },
+    ?assertEqual(ok, own_address(Signer, sign(Control, Opts), Opts)),
+    ?assertEqual(
+        ok,
+        own_address(Signer, sign(Control#{ <<"address">> => Signer }, Opts), Opts)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 403 }},
+        own_address(Signer, sign(Control#{ <<"address">> => Other }, Opts), Opts)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 403 }},
+        own_address(Signer, (sign(Control, Opts))#{ <<"address">> => Other }, Opts)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 403 }},
+        own_address(
+            Signer,
+            #{ <<"priv">> => #{ <<"http-request">> => #{ <<"address">> => Other } } },
+            Opts
+        )
     ).
 -endif.
