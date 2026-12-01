@@ -17,6 +17,7 @@
 %%% register and response requests so the broker can attribute their cost.
 %%% A broker refuses a register or response whose request gives an `address'
 %%% other than its signer's.
+%%% A registration waits at most the broker's `tunnel-register-timeout'.
 %%%
 %%% Application messages are loaded at their source and carried unchanged
 %%% inside signed envelopes. A response is the message that the origin's HTTP
@@ -63,7 +64,7 @@ wait(Address, Control, Opts) ->
         dev_tunnel_server:register(
             broker(Opts),
             Address,
-            timeout(tunnel_register_timeout, 45_000, #{}, Control, Opts)
+            register_timeout(Control, Opts)
         ),
     meter(Start, Opts),
     case Result of
@@ -456,6 +457,14 @@ response_timeout(Base, Req, Opts) ->
     Limit = integer(hb_opts:get(tunnel_response_timeout, 300_000, Opts)),
     shorter(timeout(tunnel_response_timeout, 300_000, Base, Req, Opts), Limit).
 
+%% @doc Bound a registration's wait by the broker's own
+%% `tunnel-register-timeout', as `response_timeout/3' bounds a call. Metering
+%% charges a wait when it ends, so a worker's `infinity', or a wait past the
+%% limit, becomes the limit.
+register_timeout(Control, Opts) ->
+    Limit = integer(hb_opts:get(tunnel_register_timeout, 45_000, Opts)),
+    shorter(timeout(tunnel_register_timeout, 45_000, #{}, Control, Opts), Limit).
+
 %% @doc Return the shorter of a request's wait and the node's limit, treating
 %% `infinity' as the longer. An invalid wait passes through for the broker to
 %% refuse.
@@ -782,4 +791,18 @@ own_address_test() ->
             Opts
         )
     ).
+
+register_timeout_test() ->
+    Limited = #{ <<"tunnel-register-timeout">> => 1_000 },
+    Wait = fun(Asked, Opts) -> register_timeout(#{ <<"tunnel-timeout">> => Asked }, Opts) end,
+    ?assertEqual(1_000, Wait(<<"infinity">>, Limited)),
+    ?assertEqual(1_000, Wait(600_000, Limited)),
+    ?assertEqual(500, Wait(500, Limited)),
+    ?assertEqual(1_000, register_timeout(#{}, Limited)),
+    ?assertEqual(45_000, Wait(<<"infinity">>, #{})),
+    ?assertEqual(
+        600_000,
+        Wait(600_000, #{ <<"tunnel-register-timeout">> => <<"infinity">> })
+    ),
+    ?assertEqual(invalid, Wait(<<"soon">>, Limited)).
 -endif.
