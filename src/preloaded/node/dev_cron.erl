@@ -32,9 +32,12 @@ once(_Base, Req, Opts) ->
             ReqMsgID = hb_message:id(Req, all, Opts),
             % make the path specific for the end device to be used
             ModifiedReq =
-                maps:remove(
-                    <<"cron-path">>,
-                    maps:put(<<"path">>, CronPath, Req)
+                with_ip(
+                    maps:remove(
+                        <<"cron-path">>,
+                        maps:put(<<"path">>, CronPath, Req)
+                    ),
+                    Opts
                 ),
             % A task runs in one worker: a repeated request while it runs
             % answers with the same task.
@@ -96,13 +99,16 @@ every(_Base, Req, Opts) ->
                 end,
                 ReqMsgID = hb_message:id(Req, all, Opts),
                 ModifiedReq =
-                    hb_maps:without(
-                        [
-                            <<"interval">>,
-                            <<"cron-path">>,
-                            <<"every">>
-                        ],
-                        Req,
+                    with_ip(
+                        hb_maps:without(
+                            [
+                                <<"interval">>,
+                                <<"cron-path">>,
+                                <<"every">>
+                            ],
+                            Req,
+                            Opts
+                        ),
                         Opts
                     ),
                 % A task runs in one worker: a repeated request while it runs
@@ -237,6 +243,18 @@ parse_time(BinString) ->
         "hour" ++ _ -> Amount * 60 * 60 * 1000;
         "day" ++ _ -> Amount * 24 * 60 * 60 * 1000;
         _ -> throw({invalid_time_unit, UnitStr})
+    end.
+
+%% @doc Give the request of a task the private `ip' `cron@1.0' if it has none.
+%% The node's request hooks identify a caller by its `ip' (`rate-limit@1.0'
+%% keeps a balance for each), so the executions of a task that the node
+%% registers itself are counted together, and apart from other requests that
+%% have no `ip', such as those relayed by `tunnel@1.0'. A task that a client
+%% registers keeps the client's `ip'.
+with_ip(Req, Opts) ->
+    case hb_private:get(<<"ip">>, Req, Opts) of
+        not_found -> hb_private:set(Req, <<"ip">>, <<"cron@1.0">>, Opts);
+        _ -> Req
     end.
 
 %% @doc Extract the path from the request message, given the name of the key
@@ -454,6 +472,172 @@ every_worker_loop_test() ->
             }
         ),
         throw({test_timeout_waiting_for_state, {id, ID}})
+    end.
+
+%% @doc A task's executions carry the address of the client whose request
+%% registered the task. A task that the node registers itself has no client,
+%% and its executions carry the address `cron@1.0'.
+tick_ip_test() ->
+    Wallet = ar_wallet:new(),
+    Node = hb_http_server:start_node(#{ <<"priv-wallet">> => Wallet }),
+    Opts =
+        hb_http_server:get_opts(
+            #{
+                <<"http-server">> =>
+                    hb_util:human_id(ar_wallet:to_address(Wallet))
+            }
+        ),
+    % A task that the node registers, through AO-Core.
+    Internal = spawn(fun test_worker/0),
+    InternalID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    hb_name:register({<<"test">>, InternalID}, Internal),
+    {ok, #{ <<"body">> := InternalTask }} =
+        hb_ao:resolve(
+            #{ <<"device">> => <<"cron@1.0">> },
+            #{
+                <<"path">> => <<"every">>,
+                <<"interval">> => <<"100-milliseconds">>,
+                <<"cron-path">> => <<"/~test-device@1.0/update_state">>,
+                <<"test-id">> => InternalID
+            },
+            Opts
+        ),
+    % A task that a client registers, over HTTP.
+    Client = spawn(fun test_worker/0),
+    ClientID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    hb_name:register({<<"test">>, ClientID}, Client),
+    {ok, #{ <<"body">> := ClientTask }} =
+        hb_http:get(
+            Node,
+            <<
+                "/~cron@1.0/every?test-id=", ClientID/binary,
+                "&interval=100-milliseconds",
+                "&cron-path=/~test-device@1.0/update_state"
+            >>,
+            #{}
+        ),
+    timer:sleep(500),
+    ?assertEqual(
+        <<"cron@1.0">>,
+        hb_private:get(<<"ip">>, worker_state(Internal), Opts)
+    ),
+    ?assertEqual(
+        <<"127.0.0.1">>,
+        hb_private:get(<<"ip">>, worker_state(Client), Opts)
+    ),
+    stop_tasks([InternalTask, ClientTask], Opts).
+
+%% @doc The executions of tasks that the node registers itself are counted by
+%% `rate-limit@1.0' apart from other requests without a client address. Once
+%% they have used up their balance, a request through `tunnel@1.0', which has
+%% no client address either, is still served.
+tick_rate_limit_test() ->
+    % A broker that relays requests to the origin, and an origin that serves
+    % each caller 19 requests, with no recharge during the test.
+    Broker =
+        hb_http_server:start_node(
+            #{
+                <<"on">> =>
+                    #{
+                        <<"request">> =>
+                            #{
+                                <<"device">> => <<"tunnel@1.0">>,
+                                <<"path">> => <<"request">>
+                            }
+                    }
+            }
+        ),
+    Wallet = ar_wallet:new(),
+    Origin = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    hb_http_server:start_node(
+        #{
+            <<"priv-wallet">> => Wallet,
+            <<"rate-limit-max">> => 20,
+            <<"rate-limit-requests">> => 1,
+            <<"rate-limit-period">> => 3600,
+            <<"on">> =>
+                #{
+                    <<"request">> =>
+                        #{ <<"device">> => <<"rate-limit@1.0">> }
+                }
+        }
+    ),
+    Opts = hb_http_server:get_opts(#{ <<"http-server">> => Origin }),
+    {ok, _} =
+        hb_ao:resolve(
+            #{ <<"device">> => <<"tunnel@1.0">> },
+            #{ <<"path">> => <<"connect">>, <<"peer">> => Broker },
+            Opts
+        ),
+    % Four tasks that the node registers, each executing every 20 ms.
+    Worker = spawn(fun test_worker/0),
+    ID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    hb_name:register({<<"test">>, ID}, Worker),
+    Tasks =
+        lists:map(
+            fun(N) ->
+                {ok, #{ <<"body">> := Task }} =
+                    hb_ao:resolve(
+                        #{ <<"device">> => <<"cron@1.0">> },
+                        #{
+                            <<"path">> => <<"every">>,
+                            <<"interval">> => <<"20-milliseconds">>,
+                            <<"cron-path">> =>
+                                <<"/~test-device@1.0/increment_counter">>,
+                            <<"test-id">> => ID,
+                            <<"task">> => N
+                        },
+                        Opts
+                    ),
+                Task
+            end,
+            lists:seq(1, 4)
+        ),
+    % About 200 executions in a second: the limiter refuses all but 19.
+    timer:sleep(1_000),
+    #{ count := Count } = worker_state(Worker),
+    ?assert(Count > 0),
+    ?assert(Count =< 20),
+    % A request through the tunnel arrives at the origin without a client
+    % address.
+    ?assertMatch(
+        {ok, _},
+        hb_http:get(
+            Broker,
+            <<"/~meta@1.0/info/address?tunnel-target=", Origin/binary>>,
+            #{}
+        )
+    ),
+    stop_tasks(Tasks, Opts),
+    hb_ao:resolve(
+        #{ <<"device">> => <<"tunnel@1.0">> },
+        #{
+            <<"path">> => <<"connect">>,
+            <<"peer">> => Broker,
+            <<"workers">> => 0
+        },
+        Opts
+    ).
+
+%% @doc Stop each of the given tasks.
+stop_tasks(Tasks, Opts) ->
+    lists:foreach(
+        fun(Task) ->
+            {ok, _} =
+                hb_ao:resolve(
+                    #{ <<"device">> => <<"cron@1.0">> },
+                    #{ <<"path">> => <<"stop">>, <<"stop">> => Task },
+                    Opts
+                )
+        end,
+        Tasks
+    ).
+
+%% @doc Return the state of a test worker.
+worker_state(Worker) ->
+    Worker ! {get, self()},
+    receive {state, State} -> State
+    after 1000 -> throw(no_response_from_worker)
     end.
 
 %% @doc This is a helper function that is used to test the cron device.
