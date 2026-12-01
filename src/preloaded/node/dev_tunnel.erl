@@ -12,7 +12,9 @@
 %%% Hosts without a connected target pass unchanged to the next request handler.
 %%% `connect' starts, resizes or stops an outbound worker pool, for the node
 %%% itself or with the operator's signature. `status' reports waiting streams,
-%%% requests and workers for this node.
+%%% requests and workers for this node. For peer URLs listed in the origin's
+%%% `tunnel-paid-peers' option (default []), the worker signs the path of its
+%%% register and response requests so the broker can attribute their cost.
 %%%
 %%% Application messages are loaded at their source and carried unchanged
 %%% inside signed envelopes. A response is the message that the origin's HTTP
@@ -286,6 +288,14 @@ sign(Message, Opts) ->
         }
     ).
 
+%% @doc Commit the HTTP path when sending a control to a selected paid peer.
+sign_control(Peer, Path, Message, Opts) ->
+    Peers = hb_opts:get(tunnel_paid_peers, [], Opts),
+    case lists:member(Peer, hb_util:message_to_ordered_list(Peers, Opts)) of
+        true -> sign(Message#{ <<"path">> => Path }, Opts);
+        false -> sign(Message, Opts)
+    end.
+
 %% @doc If the only commitments of a reply sign its hashpath, add its unsigned
 %% commitment, over its keys other than `hashpath', as the origin's HTTP server
 %% gives it: the response message carries the reply with only its signed
@@ -515,10 +525,11 @@ client(Peer, Address, Stop, Reply, Opts) ->
                 end,
             case Reply of
                 none ->
+                    RegisterPath = <<"/~tunnel@1.0/register">>,
                     hb_http:post(
                         Peer,
-                        <<"/~tunnel@1.0/register">>,
-                        sign(Registration, Current),
+                        RegisterPath,
+                        sign_control(Peer, RegisterPath, Registration, Current),
                         HTTPOpts
                     );
                 {ok, #{ <<"status">> := 204 }} -> none;
@@ -552,8 +563,10 @@ client(Peer, Address, Stop, Reply, Opts) ->
                             hb_maps:get(<<"request">>, Control, none, Current),
                             node_opts(Current)
                         ),
+                    ResponsePath = <<"/~tunnel@1.0/response">>,
                     Envelope =
-                        sign(
+                        sign_control(
+                            Peer, ResponsePath,
                             Registration#{
                                 <<"tunnel-request-id">> => ID,
                                 <<"result-status">> => Status,
@@ -575,7 +588,7 @@ client(Peer, Address, Stop, Reply, Opts) ->
                     case
                         hb_http:post(
                             Peer,
-                            <<"/~tunnel@1.0/response">>,
+                            ResponsePath,
                             Envelope,
                             ResponseOpts
                         )
@@ -690,3 +703,31 @@ denied() ->
         <<"status">> => 403,
         <<"body">> => <<"Tunnel control signature required.">>
     }}.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+paid_peer_control_paths_test() ->
+    Peer = <<"https://relay.example">>,
+    Other = <<"https://other.example">>,
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new() },
+    PaidOpts = Opts#{ <<"tunnel-paid-peers">> => [Peer] },
+    lists:foreach(
+        fun(Path) ->
+            Msg = #{ <<"address">> => hb_opts:address(Opts) },
+            lists:foreach(
+                fun({URL, Node, Expected}) ->
+                    Signed = sign_control(URL, Path, Msg, Node),
+                    [Signer] = hb_message:signers(Signed, Node),
+                    Keys = hb_message:committed(
+                        Signed, #{ <<"committers">> => [Signer] }, Node
+                    ),
+                    ?assertEqual(Expected, lists:member(<<"path">>, Keys)),
+                    ?assertEqual(Expected, maps:get(<<"path">>, Signed, none) =:= Path)
+                end,
+                [{Peer, Opts, false}, {Other, PaidOpts, false}, {Peer, PaidOpts, true}]
+            )
+        end,
+        [<<"/~tunnel@1.0/register">>, <<"/~tunnel@1.0/response">>]
+    ).
+-endif.
