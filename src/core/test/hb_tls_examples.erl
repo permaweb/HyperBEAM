@@ -120,7 +120,7 @@ verify_csr(PEM, #{ <<"type">> := Type, <<"owner">> := N }) ->
         publicExponent = E,
         modulus = binary:decode_unsigned(N)
     },
-    {ok, EncodedInfo} = 'PKCS-10':encode('CertificationRequestInfo', Info),
+    EncodedInfo = public_key:der_encode('CertificationRequestInfo', Info),
     ?assert(public_key:verify(EncodedInfo, sha256,
         CSR#'CertificationRequest'.signature, PublicKey)),
     SPKI = Info#'CertificationRequestInfo'.subjectPKInfo,
