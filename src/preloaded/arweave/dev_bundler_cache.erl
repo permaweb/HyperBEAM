@@ -19,7 +19,15 @@
     load_items/2,
     load_items/4,
     load_items/5,
-    list_item_ids/1
+    list_item_ids/1,
+    item_state/2,
+    spent/2,
+    spent/3,
+    spend/4,
+    balance/2,
+    balances/1,
+    charge/5,
+    credit/4
 ]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -75,6 +83,8 @@ tx_id(TX, Opts) when is_map(TX) ->
 
 write_tx(TX, Items, Opts) when is_map(TX) ->
     {ok, _} = hb_cache:write(TX, Opts),
+    ok = write_pseudopath(posted_at_path(tx_id(TX, Opts)),
+        integer_to_binary(erlang:system_time(second)), Opts),
     set_tx_status(TX, <<"posted">>, Opts),
     lists:foreach(
         fun(Item) ->
@@ -84,8 +94,106 @@ write_tx(TX, Items, Opts) when is_map(TX) ->
     ),
     ok.
 
+%% @doc Mark a bundle seeded, and when: a caller that re-posts items unmined
+%% after a timeout counts it from here, not from when the item was queued.
 complete_tx(TX, Opts) ->
+    ok = write_pseudopath(seeded_at_path(tx_id(TX, Opts)),
+        integer_to_binary(erlang:system_time(second)), Opts),
     set_tx_status(TX, <<"complete">>, Opts).
+
+%% @doc Where the bundler is with an item: `queued' (in no posted bundle yet),
+%% `{posted, PostedAt}' (its bundle's transaction is posted, chunks still
+%% seeding), `{complete, SeededAt}' or `not_found'. Times are seconds; 0 for
+%% a bundle written before they were recorded.
+item_state(ItemID, Opts) ->
+    case read_pseudopath(item_path(ItemID, Opts), Opts) of
+        not_found -> not_found;
+        {ok, <<>>} -> queued;
+        {ok, TXID} ->
+            case get_tx_status(TXID, Opts) of
+                <<"complete">> -> {complete, seconds(seeded_at_path(TXID), Opts)};
+                _ -> {posted, seconds(posted_at_path(TXID), Opts)}
+            end
+    end.
+
+seeded_at_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"seeded-at">>]).
+
+posted_at_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"posted-at">>]).
+
+seconds(Path, Opts) ->
+    case read_pseudopath(Path, Opts) of
+        {ok, At} -> binary_to_integer(At);
+        not_found -> 0
+    end.
+
+%%% Spend: bundled bytes taken per signer per UTC day.
+
+spend_path(Day) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>, Day]).
+spend_path(Day, Signer) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>, Day, Signer]).
+
+%% @doc The bytes counted against `Signer' on `Day'.
+spent(Day, Signer, Opts) ->
+    case read_pseudopath(spend_path(Day, Signer), Opts) of
+        {ok, Bytes} -> binary_to_integer(Bytes);
+        not_found -> 0
+    end.
+
+%% @doc Every signer's bytes on `Day', as `[{Signer, Bytes}]'.
+spent(Day, Opts) ->
+    [ {Signer, spent(Day, Signer, Opts)} || Signer <- hb_cache:list(spend_path(Day), Opts) ].
+
+%% @doc Set `Signer''s count for `Day'. Only the bundler server calls this.
+spend(Day, Signer, Bytes, Opts) ->
+    write_pseudopath(spend_path(Day, Signer), integer_to_binary(Bytes), Opts).
+
+%%% Ledger: each signer's balance in winston, and the transfers credited.
+%%% A charge or a credit is one write of every row it changes, so a crash
+%%% keeps all of it or none: a transfer is never credited twice.
+
+balance_path(Signer) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"balance">>, Signer]).
+credited_path(TXID) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"credit">>, TXID]).
+
+%% @doc A signer's balance in winston; 0 for one never credited.
+balance(Signer, Opts) ->
+    case read_pseudopath(balance_path(Signer), Opts) of
+        {ok, W} -> binary_to_integer(W);
+        not_found -> 0
+    end.
+
+%% @doc Every signer with a balance, as `[{Signer, Winston}]'.
+balances(Opts) ->
+    [ {S, balance(S, Opts)} || S <- hb_cache:list(hb_path:to_binary([?BUNDLER_PREFIX, <<"balance">>]), Opts) ].
+
+%% @doc Charge `Price' winston to `Signer', and count `Size' bytes against it
+%% on `Day': `ok', or `{unpaid, Balance, Price}' with nothing changed. Only
+%% the bundler's ledger process calls this.
+charge(Signer, Price, Day, Size, Opts) ->
+    Balance = balance(Signer, Opts),
+    case Balance >= Price of
+        false -> {unpaid, Balance, Price};
+        true ->
+            write_rows(#{
+                balance_path(Signer) => integer_to_binary(Balance - Price),
+                spend_path(Day, Signer) => integer_to_binary(spent(Day, Signer, Opts) + Size)
+            }, Opts)
+    end.
+
+%% @doc Credit `Winston' to `Signer' for transfer `TXID', once: `ok', or
+%% `already'. Only the bundler's ledger process calls this.
+credit(TXID, Signer, Winston, Opts) ->
+    case read_pseudopath(credited_path(TXID), Opts) of
+        {ok, _} -> already;
+        not_found ->
+            write_rows(#{
+                balance_path(Signer) => integer_to_binary(balance(Signer, Opts) + Winston),
+                credited_path(TXID) => Signer
+            }, Opts)
+    end.
+
+write_rows(Rows, Opts) ->
+    hb_store:write(hb_opts:get(store, no_viable_store, Opts), Rows, Opts).
 
 %% @doc Set the status of a bundle TX.
 set_tx_status(TX, Status, Opts) ->
@@ -225,16 +333,39 @@ basic_cache_test() ->
     ok = write_item(Item, Opts),
     ItemID = item_id(Item, Opts),
     ?assertEqual(<<>>, get_item_bundle(Item, Opts)),
+    ?assertEqual(queued, item_state(ItemID, Opts)),
     TX = new_tx(1, Opts),
     ok = write_tx(TX, [Item], Opts),
     TXID = tx_id(TX, Opts),
     ?assertEqual(TXID, get_item_bundle(Item, Opts)),
     ?assertEqual(<<"posted">>, get_tx_status(TX, Opts)),
+    ?assertMatch({posted, _}, item_state(ItemID, Opts)),
+    Before = erlang:system_time(second),
     ok = complete_tx(TX, Opts),
     ?assertEqual(<<"complete">>, get_tx_status(TX, Opts)),
+    {complete, SeededAt} = item_state(ItemID, Opts),
+    ?assert(SeededAt >= Before),
+    ?assertEqual(not_found,
+        item_state(hb_util:human_id(crypto:strong_rand_bytes(32)), Opts)),
     ?assertEqual(TX, read_cache(TXID, <<"tx@1.0">>, Opts)),
     ?assertEqual(Item, read_cache(ItemID, <<"ans104@1.0">>, Opts)),
     ok.
+
+%% @doc A balance starts at nothing, is credited once per transfer, and a
+%% charge it cannot cover changes nothing.
+ledger_test() ->
+    Opts = #{<<"store">> => [hb_test_utils:test_store(hb_store_lmdb)]},
+    S = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    ?assertEqual({unpaid, 0, 1}, charge(S, 1, <<"2026-12-04">>, 10, Opts)),
+    ok = credit(<<"t1">>, S, 1000, Opts),
+    ?assertEqual(already, credit(<<"t1">>, S, 1000, Opts)),
+    ok = charge(S, 400, <<"2026-12-04">>, 10, Opts),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(<<"2026-12-04">>, S, Opts)),
+    ?assertEqual({unpaid, 600, 700}, charge(S, 700, <<"2026-12-04">>, 10, Opts)),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(<<"2026-12-04">>, S, Opts)),
+    ?assertEqual([{S, 600}], balances(Opts)).
 
 load_unbundled_items_test() ->
     Opts = #{<<"store">> => hb_test_utils:test_store()},
@@ -375,6 +506,7 @@ bundler_optimistic_cache_test() ->
     L4Item2ID  = hb_util:encode(ar_bundles:id(L4Item2,  signed)),
     % Start a real node with LMDB and POST the serialized bundle wrapper over HTTP.
     Node = hb_http_server:start_node(#{
+        <<"bundler-accept">> => <<"anyone">>,
         <<"priv-wallet">> => Wallet,
         <<"store">> => hb_test_utils:test_store(hb_store_lmdb)
     }),
