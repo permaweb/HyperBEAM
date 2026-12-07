@@ -139,14 +139,31 @@ without_credentials(Msg, Opts) when is_map(Msg) ->
 without_credentials(List, Opts) when is_list(List) ->
     [without_credentials(Item, Opts) || Item <- List];
 without_credentials(Value, _Opts) when is_binary(Value) ->
-    case uri_string:parse(Value) of
+    % A binary that is not text (a key's bytes, a hash) is not a URL:
+    % `uri_string' raises on it rather than returning an error.
+    try uri_string:parse(Value) of
         #{ userinfo := _ } = URI -> uri_string:recompose(maps:remove(userinfo, URI));
         _ -> Value
+    catch _:_ -> Value
     end;
 without_credentials(Value, _Opts) ->
     Value.
 
 %%% Tests
+
+%% @doc Credentials leave a URL; bytes that are not text pass through.
+without_credentials_test() ->
+    ?assertEqual(
+        #{ <<"url">> => <<"https://example.com/x">>, <<"key">> => <<255, 0, 254>> },
+        without_credentials(
+            #{
+                <<"url">> => <<"https://user:pass@example.com/x">>,
+                <<"key">> => <<255, 0, 254>>,
+                <<"authorization">> => <<"Bearer t">>
+            },
+            #{}
+        )
+    ).
 
 ratcheted_apply_test() ->
     Opts = #{ <<"store">> => [hb_test_utils:test_store()] },
