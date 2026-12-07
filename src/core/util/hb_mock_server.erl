@@ -65,12 +65,31 @@ start_arweave_gateway(Responses) ->
         {"/chunk", chunk, maps:get(chunk, Responses, DefaultResponse)},
         {"/tx", tx, maps:get(tx, Responses, DefaultResponse)},
         {"/price/:size", price, maps:get(price, Responses, DefaultResponse)},
+        % A transfer's price names its target.
+        {"/price/:size/:target", price_target,
+            maps:get(price_target, Responses,
+                maps:get(price, Responses, DefaultResponse))},
         {"/tx_anchor", tx_anchor, maps:get(tx_anchor, Responses, DefaultResponse)}
     ],
     {ok, MockServer, ServerHandle} = start(Endpoints),
     NodeOpts = #{
         <<"gateway">> => MockServer,
         <<"routes">> => [
+            % Chunk uploads go as JSON, as the default chunk route sends them.
+            #{
+                <<"template">> =>
+                    #{ <<"path">> => <<"^/arweave/chunk">>, <<"method">> => <<"POST">> },
+                <<"node">> => #{
+                    <<"match">> => <<"^/arweave">>,
+                    <<"with">> => MockServer,
+                    <<"opts">> =>
+                        #{
+                            <<"http-client">> => httpc,
+                            <<"protocol">> => http2,
+                            <<"http-codec">> => <<"json@1.0">>
+                        }
+                }
+            },
             #{
                 <<"template">> => <<"/arweave">>,
                 <<"node">> => #{
