@@ -80,8 +80,8 @@ tx(Base, Request, Opts) ->
 %% successful response has been received.
 %% 
 %% Note: When uploading ans104 transactions, this function will use the
-%% node's default bundler. If instead you want to use this node as a bundler
-%% you should use the ~bundler@1.0 device.
+%% node's bundlers (`bundler-ans104'), in order. If instead you want to use
+%% this node as a bundler you should use the ~bundler@1.0 device.
 -spec post_tx(
     #{ _ => _ },
     #{ 'arweave-subject' => binary(), _ => _ },
@@ -152,18 +152,52 @@ post_tx(_Base, Request, Opts, <<"tx@1.0">>) ->
     end,
     Res;
 post_tx(_Base, Request, Opts, <<"ans104@1.0">>) ->
-    hb_http:post(
-        hb_opts:get(bundler_ans104, not_found, Opts),
-        #{
-            <<"path">> => <<"/~bundler@1.0/tx">>,
-            <<"bundler-subject">> => <<"body">>,
-            <<"body">> => Request
-        },
-        Opts
-    );
+    % The node signs the request that carries the item, so a bundler that
+    % keeps balances can charge the node rather than the item's own signer.
+    Envelope =
+        hb_message:commit(
+            #{
+                <<"path">> => <<"/~bundler@1.0/tx">>,
+                <<"bundler-subject">> => <<"body">>,
+                <<"body">> => Request
+            },
+            Opts
+        ),
+    post_to_bundlers(bundlers(Opts), Envelope, Opts, {error, no_bundler});
 post_tx(_Base, _Request, _Opts, Device) ->
     ?event(error, {unsupported_commitment_device, Device}),
     {error, <<"Unsupported commitment device on `POST tx` request.">>}.
+
+%% @doc The bundlers an ANS-104 item is posted to, in order:
+%% `bundler-ans104' is one node URL or a list of them.
+bundlers(Opts) ->
+    case hb_opts:get(bundler_ans104, not_found, Opts) of
+        not_found -> [];
+        URL when is_binary(URL) -> [URL];
+        [C | _] = URL when is_integer(C) -> [list_to_binary(URL)];
+        URLs when is_list(URLs) -> [ hb_util:bin(U) || U <- URLs ];
+        URLs when is_map(URLs) ->
+            [ hb_util:bin(U) || U <- hb_util:message_to_ordered_list(URLs, Opts) ]
+    end.
+
+%% @doc Post to each bundler in turn until one takes the item. A bundler that
+%% refuses it (a `402' for an empty balance, say) or cannot be reached hands
+%% it to the next; the last one's answer is returned.
+post_to_bundlers([], _Envelope, _Opts, Last) ->
+    Last;
+post_to_bundlers([Bundler | Rest], Envelope, Opts, _Last) ->
+    Res =
+        try hb_http:post(Bundler, Envelope, Opts)
+        catch Class:Reason -> {error, {Class, Reason}}
+        end,
+    case Res of
+        {ok, _} -> Res;
+        {created, _} -> Res;
+        _ when Rest =:= [] -> Res;
+        _ ->
+            ?event(warning, {bundler_refused_item, {bundler, Bundler}, {result, Res}}),
+            post_to_bundlers(Rest, Envelope, Opts, Res)
+    end.
 
 post_tx_header(TX, Opts) ->
     JSON = ar_tx:tx_to_json_struct(TX#tx{ data = <<>> }),
