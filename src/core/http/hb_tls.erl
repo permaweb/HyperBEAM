@@ -1,7 +1,7 @@
 %%% @doc TLS policy and node-wallet key adapter.
 -module(hb_tls).
 -export([config/1, certificate_expiry/1, install/3, socket_options/2]).
--export([csr/2, certificate_chain/1]).
+-export([csr/2, certificate_chain/1, pkcs10_encode/2]).
 -export([wallet/1, validate/3, certificate_lifetime/1, notify/1]).
 -include("include/ar.hrl").
 -include_lib("public_key/include/public_key.hrl").
@@ -119,7 +119,7 @@ csr(Wallet = #{ <<"type">> := Type = ?RSA_SIGN_TYPE }, Domains) ->
     )}],
     {Info, EncodedInfo} = csr_info(Wallet, Names, Extensions,
         'CertificationRequestInfo_attributes_SETOF'),
-    Encoded = public_key:der_encode(
+    Encoded = pkcs10_encode(
         'CertificationRequest',
         #'CertificationRequest'{
             certificationRequestInfo = Info,
@@ -140,20 +140,46 @@ csr_info(Wallet, Names, Extensions, AttributeRecord) ->
         version = 0,
         subject = {rdnSequence, [[#'AttributeTypeAndValue'{
             type = ?'id-at-commonName',
-            value = public_key:der_encode('DirectoryString',
-                {utf8String, unicode:characters_to_binary(hd(Names))})
+            value = csr_common_name(hd(Names))
         }]]},
         subjectPKInfo = csr_public_key_info(Wallet),
         attributes = [{AttributeRecord,
             {1, 2, 840, 113549, 1, 9, 14}, Extensions}]
     },
     try
-        Encoded = public_key:der_encode('CertificationRequestInfo', Info),
+        Encoded = pkcs10_encode('CertificationRequestInfo', Info),
         {Info, Encoded}
     catch error:_ when AttributeRecord =/=
             'AttributePKCS-10' ->
         csr_info(Wallet, Names, Extensions, 'AttributePKCS-10')
     end.
+
+%% @doc DER-encode a PKCS#10 term with the running OTP's ASN.1 schema. OTP 28
+%% generates the `PKCS-10' module; earlier releases have no such module and
+%% encode the same types through `public_key'.
+pkcs10_encode(Type, Term) ->
+    case pkcs10_module() of
+        true ->
+            {ok, Encoded} = 'PKCS-10':encode(Type, Term),
+            Encoded;
+        false ->
+            public_key:der_encode(Type, Term)
+    end.
+
+%% @doc The subject common name, as the running OTP's schema takes it: a
+%% `DirectoryString' choice with the `PKCS-10' module, its DER without.
+csr_common_name(Name) ->
+    case pkcs10_module() of
+        true -> {utf8String, Name};
+        false ->
+            public_key:der_encode(
+                'DirectoryString',
+                {utf8String, unicode:characters_to_binary(Name)}
+            )
+    end.
+
+pkcs10_module() ->
+    code:ensure_loaded('PKCS-10') =:= {module, 'PKCS-10'}.
 
 %% @doc Represent the wallet's RSA key in a certificate request.
 csr_public_key_info(#{ <<"type">> := Type, <<"owner">> := N }) ->
@@ -261,7 +287,7 @@ csr_key_test() ->
     Encoded = csr(Wallet, [<<"localhost">>, <<"node.example">>]),
     CSR = public_key:der_decode('CertificationRequest', Encoded),
     Info = CSR#'CertificationRequest'.certificationRequestInfo,
-    EncodedInfo = public_key:der_encode('CertificationRequestInfo', Info),
+    EncodedInfo = pkcs10_encode('CertificationRequestInfo', Info),
     ?assert(public_key:verify(
         EncodedInfo,
         sha256,
