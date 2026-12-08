@@ -26,7 +26,9 @@
     spend/4,
     balance/2,
     balances/1,
-    charge/5,
+    charge/6,
+    refund/6,
+    paid/2,
     credit/4
 ]).
 -include("include/hb.hrl").
@@ -148,12 +150,23 @@ spent(Day, Opts) ->
 spend(Day, Signer, Bytes, Opts) ->
     write_pseudopath(spend_path(Day, Signer), integer_to_binary(Bytes), Opts).
 
-%%% Ledger: each signer's balance in winston, and the transfers credited.
-%%% A charge or a credit is one write of every row it changes, so a crash
-%%% keeps all of it or none: a transfer is never credited twice.
+%%% Ledger: each signer's balance in winston, the transfers credited, and
+%%% the items paid for. A charge or a credit is one write of every row it
+%%% changes, so a crash keeps all of it or none: a transfer is never credited
+%%% twice, and an item is never charged twice. A signed item stays public,
+%%% so anyone can post it again years later.
 
 balance_path(Signer) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"balance">>, Signer]).
 credited_path(TXID) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"credit">>, TXID]).
+paid_path(ItemID) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"paid">>, ItemID]).
+
+%% @doc Whether item `ItemID' has been paid for. A refunded item has not.
+paid(ItemID, Opts) ->
+    case read_pseudopath(paid_path(ItemID), Opts) of
+        {ok, <<>>} -> false;
+        {ok, _} -> true;
+        not_found -> false
+    end.
 
 %% @doc A signer's balance in winston; 0 for one never credited.
 balance(Signer, Opts) ->
@@ -166,17 +179,37 @@ balance(Signer, Opts) ->
 balances(Opts) ->
     [ {S, balance(S, Opts)} || S <- hb_cache:list(hb_path:to_binary([?BUNDLER_PREFIX, <<"balance">>]), Opts) ].
 
-%% @doc Charge `Price' winston to `Signer', and count `Size' bytes against it
-%% on `Day': `ok', or `{unpaid, Balance, Price}' with nothing changed. Only
-%% the bundler's ledger process calls this.
-charge(Signer, Price, Day, Size, Opts) ->
-    Balance = balance(Signer, Opts),
-    case Balance >= Price of
-        false -> {unpaid, Balance, Price};
+%% @doc Charge `Price' winston to `Signer' for item `ItemID', and count
+%% `Size' bytes against it on `Day': `ok'; `already' for an item paid for
+%% before, however long ago; or `{unpaid, Balance, Price}'. Only `ok' changes
+%% anything. Only the bundler's ledger process calls this.
+charge(Signer, ItemID, Price, Day, Size, Opts) ->
+    case paid(ItemID, Opts) of
+        true -> already;
+        false ->
+            Balance = balance(Signer, Opts),
+            case Balance >= Price of
+                false -> {unpaid, Balance, Price};
+                true ->
+                    write_rows(#{
+                        balance_path(Signer) => integer_to_binary(Balance - Price),
+                        spend_path(Day, Signer) => integer_to_binary(spent(Day, Signer, Opts) + Size),
+                        paid_path(ItemID) => Signer
+                    }, Opts)
+            end
+    end.
+
+%% @doc Undo `charge/6' for an item the bundler did not take (its cache write
+%% failed): `ok', or `not_paid' with nothing changed. A re-post is then
+%% charged afresh. Only the bundler's ledger process calls this.
+refund(Signer, ItemID, Price, Day, Size, Opts) ->
+    case paid(ItemID, Opts) of
+        false -> not_paid;
         true ->
             write_rows(#{
-                balance_path(Signer) => integer_to_binary(Balance - Price),
-                spend_path(Day, Signer) => integer_to_binary(spent(Day, Signer, Opts) + Size)
+                balance_path(Signer) => integer_to_binary(balance(Signer, Opts) + Price),
+                spend_path(Day, Signer) => integer_to_binary(max(0, spent(Day, Signer, Opts) - Size)),
+                paid_path(ItemID) => <<>>
             }, Opts)
     end.
 
@@ -352,20 +385,39 @@ basic_cache_test() ->
     ok.
 
 %% @doc A balance starts at nothing, is credited once per transfer, and a
-%% charge it cannot cover changes nothing.
+%% charge it cannot cover changes nothing. An item is charged once, ever; a
+%% refund puts back its price and bytes, and it can be charged again.
 ledger_test() ->
     Opts = #{<<"store">> => [hb_test_utils:test_store(hb_store_lmdb)]},
     S = hb_util:human_id(crypto:strong_rand_bytes(32)),
-    ?assertEqual({unpaid, 0, 1}, charge(S, 1, <<"2026-12-04">>, 10, Opts)),
+    [I1, I2, I3] = [ hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- [1, 2, 3] ],
+    Day = <<"2026-12-04">>,
+    ?assertEqual({unpaid, 0, 1}, charge(S, I1, 1, Day, 10, Opts)),
+    ?assertNot(paid(I1, Opts)),
     ok = credit(<<"t1">>, S, 1000, Opts),
     ?assertEqual(already, credit(<<"t1">>, S, 1000, Opts)),
-    ok = charge(S, 400, <<"2026-12-04">>, 10, Opts),
+    ok = charge(S, I1, 400, Day, 10, Opts),
+    ?assert(paid(I1, Opts)),
     ?assertEqual(600, balance(S, Opts)),
-    ?assertEqual(10, spent(<<"2026-12-04">>, S, Opts)),
-    ?assertEqual({unpaid, 600, 700}, charge(S, 700, <<"2026-12-04">>, 10, Opts)),
+    ?assertEqual(10, spent(Day, S, Opts)),
+    % The same item again, by anyone, on any day: nothing changes.
+    ?assertEqual(already, charge(S, I1, 400, Day, 10, Opts)),
+    ?assertEqual(already, charge(<<"other">>, I1, 1, <<"2027-01-01">>, 10, Opts)),
     ?assertEqual(600, balance(S, Opts)),
-    ?assertEqual(10, spent(<<"2026-12-04">>, S, Opts)),
-    ?assertEqual([{S, 600}], balances(Opts)).
+    ?assertEqual(10, spent(Day, S, Opts)),
+    ?assertEqual({unpaid, 600, 700}, charge(S, I2, 700, Day, 10, Opts)),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(Day, S, Opts)),
+    % A refund puts it all back, once; then the item is charged afresh.
+    ok = charge(S, I3, 100, Day, 5, Opts),
+    ok = refund(S, I3, 100, Day, 5, Opts),
+    ?assertEqual(not_paid, refund(S, I3, 100, Day, 5, Opts)),
+    ?assertNot(paid(I3, Opts)),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(Day, S, Opts)),
+    ok = charge(S, I3, 100, Day, 5, Opts),
+    ?assertEqual(500, balance(S, Opts)),
+    ?assertEqual([{S, 500}], balances(Opts)).
 
 load_unbundled_items_test() ->
     Opts = #{<<"store">> => hb_test_utils:test_store()},

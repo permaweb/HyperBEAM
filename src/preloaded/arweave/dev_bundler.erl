@@ -33,10 +33,11 @@
 %%% included, so a max size of N chunks never pays for N+1.
 %%%
 %%% One bundler can serve any number of nodes: they post their signed items
-%%% to its `item' key. An item is taken once:
-%%% one the bundler already holds (queued, or in a bundle still seeding) is
-%%% answered as taken and not queued again, so a sender that re-posts, or
-%%% falls back here, never pays twice.
+%%% to its `item' key. An item is taken and paid for once, ever: one the
+%%% bundler has taken before (queued, in a bundle, or long since bundled) is
+%%% answered as taken, charging nothing and queued no second time. A signed
+%%% item is public once it is on Arweave, so anyone can post it again; a
+%%% repeat never spends anyone's balance.
 %%%
 %%% With `funded', an item is paid for by the signer of the request that
 %%% carried it in a `bundler-subject' key, when that request is signed: a
@@ -198,30 +199,24 @@ unpaid(Signer, Shortfall, Opts) ->
 addresses(Committers) ->
     [ A || C <- Committers, {ok, A} <- [hb_committer:address(hb_util:bin(C))] ].
 
-%% @doc Take a verified item for a bundle, once, and paid for by `Payer'.
-%% An item the bundler already holds (queued, or in a bundle still seeding)
-%% is answered as taken and queued no second time, so a sender that posts
-%% again, or falls back here after another bundler took it, never pays twice.
-%% Otherwise its price is charged to the payer's balance before anything is
-%% written; a payer that cannot pay is refused 402.
+%% @doc Take a verified item for a bundle, once, and paid for by `Payer',
+%% once. An item the bundler has taken before is answered as taken, charging
+%% nothing and queued no second time, however long ago and by whoever posts
+%% it. Otherwise its price is charged to the payer's balance before anything
+%% is written; a payer that cannot pay is refused 402.
 admit(Item, Payer, Req, Opts) ->
     ItemID = hb_message:id(Item, signed, Opts),
     case held(ItemID, Opts) of
-        true ->
-            {ok, #{
-                <<"id">> => ItemID,
-                <<"timestamp">> => erlang:system_time(millisecond),
-                <<"price">> => 0,
-                <<"held">> => true
-            }};
+        true -> taken(ItemID);
         false ->
             % Size the item for its bundle before it is written anywhere, so
             % an item that cannot be bundled is refused with nothing cached,
             % indexed or charged.
             BundledSize = bundled_item_size(Item, Opts),
-            case charge(Payer, BundledSize, Opts) of
+            case charge(Payer, ItemID, BundledSize, Opts) of
                 {ok, Price} ->
-                    queue_verified(Item, ItemID, BundledSize, Price, Req, Opts);
+                    queue_verified(Item, ItemID, Payer, BundledSize, Price, Req, Opts);
+                already -> taken(ItemID);
                 {unpaid, Balance, Price} -> unpaid(Payer, Balance, Price, Opts);
                 {error, Reason} ->
                     {error, #{
@@ -232,14 +227,23 @@ admit(Item, Payer, Req, Opts) ->
             end
     end.
 
-%% Whether the bundler holds an item already: queued, or in a bundle still
-%% seeding. A state that cannot be read is not held: the item goes on, and
-%% its own cache write says what is wrong.
+%% An item taken before, answered with a receipt that charges nothing.
+taken(ItemID) ->
+    {ok, #{
+        <<"id">> => ItemID,
+        <<"timestamp">> => erlang:system_time(millisecond),
+        <<"price">> => 0,
+        <<"held">> => true
+    }}.
+
+%% Whether the bundler has an item's records: queued, or in a bundle seeding
+%% or seeded. Its paid row, which the ledger reads in `charge/4', covers the
+%% rest. A state that cannot be read is not held: the ledger still refuses
+%% to charge for it twice.
 held(ItemID, Opts) ->
     try item_state(ItemID, Opts) of
-        queued -> true;
-        {posted, _} -> true;
-        _ -> false
+        not_found -> false;
+        _ -> true
     catch _:_ -> false
     end.
 
@@ -274,19 +278,20 @@ chunk_price(Opts) ->
             end
     end.
 
-%% Charge an item of `Size' bytes to `Signer': `ok', `{unpaid, Balance,
-%% Price}', or `{error, Reason}' when the price or the balance cannot be
-%% read, which refuses the item. A node that takes `anyone' charges through
+%% Charge item `ItemID' of `Size' bytes to `Signer': `{ok, Price}', `already'
+%% for an item paid for before, `{unpaid, Balance, Price}', or
+%% `{error, Reason}' when the price or the balance cannot be read, which
+%% refuses the item. A node that takes `anyone' charges through
 %% its payment device instead, and keeps no ledger. One process per bundler keeps the ledger,
 %% an item at a time, so concurrent posts cannot spend one balance twice; it
 %% is not the bundler server, so a post never waits behind a dispatch.
-charge(Signer, Size, Opts) ->
+charge(Signer, ItemID, Size, Opts) ->
     case anyone(Opts) orelse chunk_price(Opts) of
         true -> {ok, 0};
         {error, Reason} -> {error, Reason};
         {ok, ChunkPrice} ->
             Price = price(Size, ChunkPrice),
-            case ledger(Opts, {charge, Signer, Size, Price}) of
+            case ledger(Opts, {charge, Signer, ItemID, Size, Price}) of
                 ok -> {ok, Price};
                 Other -> Other
             end
@@ -319,8 +324,10 @@ ledger_loop(Opts) ->
 %% path, and a test's. Not a key.
 credit(TXID, Signer, Winston, Opts) -> ledger(Opts, {credit, TXID, Signer, Winston}).
 
-apply_op({charge, Signer, Size, Price}, Opts) ->
-    dev_bundler_cache:charge(Signer, Price, today(), Size, Opts);
+apply_op({charge, Signer, ItemID, Size, Price}, Opts) ->
+    dev_bundler_cache:charge(Signer, ItemID, Price, today(), Size, Opts);
+apply_op({refund, Signer, ItemID, Size, Price}, Opts) ->
+    dev_bundler_cache:refund(Signer, ItemID, Price, today(), Size, Opts);
 apply_op({credit, TXID, Signer, Winston}, Opts) ->
     dev_bundler_cache:credit(TXID, Signer, Winston, Opts).
 
@@ -690,7 +697,7 @@ turbo_info(_Base, _Req, Opts) ->
 
 %% @doc Cache a verified item and queue it for its bundle. The reply names the
 %% winston its signer was charged (`price').
-queue_verified(Item, ItemID, BundledSize, Price, Req, Opts) ->
+queue_verified(Item, ItemID, Payer, BundledSize, Price, Req, Opts) ->
     ServerPID = ensure_server(Opts),
     case cache_item(Item, Opts) of
         ok ->
@@ -707,6 +714,8 @@ queue_verified(Item, ItemID, BundledSize, Price, Req, Opts) ->
                 bundler_short,
                 {cache_write_failed, {id, {explicit, ItemID}}, {reason, Reason}}
             ),
+            % Not taken, so not paid for: a re-post is charged afresh.
+            Price > 0 andalso ledger(Opts, {refund, Payer, ItemID, BundledSize, Price}),
             {error, Reason}
     end.
 
