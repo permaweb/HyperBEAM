@@ -16,14 +16,17 @@ else
 endif
 
 UNAME_SYS := $(shell uname -s)
+UNAME_MACHINE := $(shell uname -m)
 
 # Set default libs path for secp256k1 implementation
 SECP256K1_LDLIBS = -L /usr/lib -L /usr/local/lib
 
 ifeq ($(UNAME_SYS), Linux)
+ifeq ($(UNAME_MACHINE), x86_64)
 	# _mm_crc32_u32 support
 	CFLAGS += -msse4.2
 	CXXFLAGS += -msse4.2
+endif
 endif
 
 ERTS_INCLUDE_DIR ?= $(shell erl -noshell -eval 'io:format("~ts/erts-~ts/include/", [code:root_dir(), erlang:system_info(version)]).' -s init stop)
