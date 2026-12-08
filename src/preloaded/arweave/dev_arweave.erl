@@ -22,6 +22,9 @@
 -export([tx/3, raw/3, chunk/3, block/3, current/3, status/3, price/3, tx_anchor/3]).
 -export([pending/3, block_heights/3, blocks/3, block_index/3]).
 -export([post_tx_header/2, post_tx/3, post_tx/4, post_chunk/2]).
+%% The fields of an Arweave chunk upload (`POST /chunk').
+-define(CHUNK_UPLOAD_FIELDS,
+    [<<"chunk">>, <<"data_path">>, <<"offset">>, <<"data_size">>, <<"data_root">>]).
 %%% Helper functions for `dev_arweave_data'
 -export([request/3, request/4]).
 -include("include/hb.hrl").
@@ -77,8 +80,8 @@ tx(Base, Request, Opts) ->
 %% successful response has been received.
 %% 
 %% Note: When uploading ans104 transactions, this function will use the
-%% node's default bundler. If instead you want to use this node as a bundler
-%% you should use the ~bundler@1.0 device.
+%% node's bundlers (`bundler-ans104'), in order. If instead you want to use
+%% this node as a bundler you should use the ~bundler@1.0 device.
 -spec post_tx(
     #{ _ => _ },
     #{ 'arweave-subject' => binary(), _ => _ },
@@ -149,18 +152,52 @@ post_tx(_Base, Request, Opts, <<"tx@1.0">>) ->
     end,
     Res;
 post_tx(_Base, Request, Opts, <<"ans104@1.0">>) ->
-    hb_http:post(
-        hb_opts:get(bundler_ans104, not_found, Opts),
-        #{
-            <<"path">> => <<"/~bundler@1.0/tx">>,
-            <<"bundler-subject">> => <<"body">>,
-            <<"body">> => Request
-        },
-        Opts
-    );
+    % The node signs the request that carries the item, so a bundler that
+    % keeps balances can charge the node rather than the item's own signer.
+    Envelope =
+        hb_message:commit(
+            #{
+                <<"path">> => <<"/~bundler@1.0/tx">>,
+                <<"bundler-subject">> => <<"body">>,
+                <<"body">> => Request
+            },
+            Opts
+        ),
+    post_to_bundlers(bundlers(Opts), Envelope, Opts, {error, no_bundler});
 post_tx(_Base, _Request, _Opts, Device) ->
     ?event(error, {unsupported_commitment_device, Device}),
     {error, <<"Unsupported commitment device on `POST tx` request.">>}.
+
+%% @doc The bundlers an ANS-104 item is posted to, in order:
+%% `bundler-ans104' is one node URL or a list of them.
+bundlers(Opts) ->
+    case hb_opts:get(bundler_ans104, not_found, Opts) of
+        not_found -> [];
+        URL when is_binary(URL) -> [URL];
+        [C | _] = URL when is_integer(C) -> [list_to_binary(URL)];
+        URLs when is_list(URLs) -> [ hb_util:bin(U) || U <- URLs ];
+        URLs when is_map(URLs) ->
+            [ hb_util:bin(U) || U <- hb_util:message_to_ordered_list(URLs, Opts) ]
+    end.
+
+%% @doc Post to each bundler in turn until one takes the item. A bundler that
+%% refuses it (a `402' for an empty balance, say) or cannot be reached hands
+%% it to the next; the last one's answer is returned.
+post_to_bundlers([], _Envelope, _Opts, Last) ->
+    Last;
+post_to_bundlers([Bundler | Rest], Envelope, Opts, _Last) ->
+    Res =
+        try hb_http:post(Bundler, Envelope, Opts)
+        catch Class:Reason -> {error, {Class, Reason}}
+        end,
+    case Res of
+        {ok, _} -> Res;
+        {created, _} -> Res;
+        _ when Rest =:= [] -> Res;
+        _ ->
+            ?event(warning, {bundler_refused_item, {bundler, Bundler}, {result, Res}}),
+            post_to_bundlers(Rest, Envelope, Opts, Res)
+    end.
 
 post_tx_header(TX, Opts) ->
     JSON = ar_tx:tx_to_json_struct(TX#tx{ data = <<>> }),
@@ -511,16 +548,21 @@ chunk(Base, Request, Opts) ->
         <<"GET">> -> dev_arweave_data:get_chunk(Base, Request, Opts)
     end.
 
-%% @doc Post a single chunk to the Arweave node, via its JSON encoding
+%% @doc Post a single chunk through the `/arweave/chunk' route: to every node
+%% that syncs the tip, as the JSON an Arweave node parses (the route's
+%% `json@1.0' codec), as `post_tx_header' sends `/tx'. Not to the `gateway':
+%% `arweave.net' answers HyperBEAM's request with 400 (2026-12-03), and one
+%% gateway is not the several peers a new chunk has to reach. Only the chunk's
+%% own fields are sent, never the request's `path' or `method'.
 post_chunk(_Base, Request, Opts) ->
     post_chunk(Request, Opts).
 post_chunk(Request, Opts) ->
-    hb_http:post(
-        hb_opts:get(gateway, not_found, Opts),
-        #{
-            <<"path">> => <<"/chunk">>,
-            <<"body">> => hb_json:encode(Request)
-        },
+    Chunk = maps:with(?CHUNK_UPLOAD_FIELDS, Request),
+    request(
+        <<"POST">>,
+        <<"/chunk">>,
+        Chunk,
+        [{offset, maps:get(<<"offset">>, Chunk, unknown)}],
         Opts
     ).
 
@@ -825,11 +867,19 @@ price(Base, Request, Opts) ->
             not_found,
             Opts
         ),
+    % A `target' prices a transfer to that address, with the network's fee
+    % for a wallet that has never held AR.
+    Target =
+        case hb_maps:get(<<"target">>, Request, <<>>, Opts) of
+            <<>> -> <<>>;
+            T -> <<"/", (hb_util:bin(T))/binary>>
+        end,
     case Size of
         not_found ->
             {error, not_found};
         _ ->
-            request(<<"GET">>, <<"/price/", (hb_util:bin(Size))/binary>>, Opts)
+            request(<<"GET">>,
+                <<"/price/", (hb_util:bin(Size))/binary, Target/binary>>, Opts)
     end.
 
 -spec tx_anchor(#{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
@@ -968,7 +1018,8 @@ to_message(Path, Method, {failure, Response}, LogExtra, _Req, _Opts) when is_map
 to_message(Path, Method, {failure, _Response}, LogExtra, _Req, _Opts) ->
     event_request(Path, Method, server_error, LogExtra),
     {error, server_error};
-to_message(Path = <<"/tx">>, <<"POST">>, {ok, Response}, LogExtra, _Req, _Opts) ->
+to_message(Path, <<"POST">>, {ok, Response}, LogExtra, _Req, _Opts)
+        when Path =:= <<"/tx">>; Path =:= <<"/chunk">> ->
     Status = maps:get(<<"status">>, Response, 200),
     event_request(Path, <<"POST">>, Status, LogExtra),
     {ok, Response};
@@ -1646,6 +1697,71 @@ post_tx_json_payload(ClientOpts) ->
     TX = hb_message:convert(Msg, <<"tx@1.0">>, <<"structured@1.0">>, ClientOpts),
     JSON = ar_tx:tx_to_json_struct(TX#tx{ data = <<>> }),
     hb_json:encode(JSON).
+
+%% @doc A chunk goes to every node the `/arweave/chunk' route names, as the
+%% chunk's own fields in JSON, and never to the `gateway'.
+post_chunk_uses_route_test() ->
+    {ok, Gateway, GatewayHandle} =
+        hb_mock_server:start([{"/chunk", gateway_chunk, {400, <<"no">>}}]),
+    {ok, Node1, Handle1} = hb_mock_server:start([{"/chunk", chunk, {200, <<"OK">>}}]),
+    {ok, Node2, Handle2} = hb_mock_server:start([{"/chunk", chunk, {200, <<"OK">>}}]),
+    Peer =
+        fun(Node) ->
+            #{
+                <<"match">> => <<"^/arweave">>,
+                <<"with">> => Node,
+                <<"opts">> =>
+                    #{ <<"http-client">> => httpc, <<"http-codec">> => <<"json@1.0">> }
+            }
+        end,
+    Opts = #{
+        <<"store">> => [hb_test_utils:test_store()],
+        <<"gateway">> => Gateway,
+        <<"routes">> =>
+            [
+                #{
+                    <<"template">> =>
+                        #{ <<"path">> => <<"^/arweave/chunk">>, <<"method">> => <<"POST">> },
+                    <<"nodes">> => [Peer(Node1), Peer(Node2)],
+                    <<"parallel">> => true,
+                    <<"responses">> => 2,
+                    <<"stop-after">> => false,
+                    <<"admissible-status">> => 200
+                }
+            ]
+    },
+    Chunk = #{
+        <<"chunk">> => hb_util:encode(<<"data">>),
+        <<"data_path">> => hb_util:encode(<<"path">>),
+        <<"offset">> => <<"3">>,
+        <<"data_size">> => <<"4">>,
+        <<"data_root">> => hb_util:encode(<<0:256>>)
+    },
+    try
+        ?assertMatch(
+            {ok, #{ <<"status">> := 200 }},
+            post_chunk(
+                Chunk#{ <<"path">> => <<"chunk">>, <<"method">> => <<"POST">> },
+                Opts
+            )
+        ),
+        lists:foreach(
+            fun(Handle) ->
+                [Posted] = hb_mock_server:get_requests(chunk, 1, Handle),
+                % The route's `json@1.0' codec also writes `method', which an
+                % Arweave node ignores; `path' never reaches the body.
+                Body = hb_json:decode(maps:get(<<"body">>, Posted)),
+                ?assertEqual(Chunk, maps:with(maps:keys(Chunk), Body)),
+                ?assertNot(maps:is_key(<<"path">>, Body))
+            end,
+            [Handle1, Handle2]
+        ),
+        ?assertEqual([], hb_mock_server:get_requests(GatewayHandle, gateway_chunk))
+    after
+        hb_mock_server:stop(GatewayHandle),
+        hb_mock_server:stop(Handle1),
+        hb_mock_server:stop(Handle2)
+    end.
 
 post_tx_json_request(Server, ClientOpts) ->
     Serialized = post_tx_json_payload(ClientOpts),
