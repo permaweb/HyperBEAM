@@ -118,10 +118,10 @@
 -define(MEMBER_CURSOR, "member=").
 %% The most matches a page reads by default, for its `count' or its edges.
 -define(DEFAULT_MAX_INDEX_COUNT, 1000).
-%% The bytes read past an offset when the item's header runs beyond its
-%% chunk: signature, owner, target, anchor and tags, which ANS-104 caps at
-%% 4 KiB.
--define(ITEM_PROBE_LENGTH, 8192).
+%% The largest ANS-104 header: type, signature, owner, both optional fields,
+%% tag counts and 4 KiB of encoded tags.
+-define(ITEM_PROBE_LENGTH,
+    (2 + ?MLDSA65_SIGNATURE_SIZE + ?MLDSA65_PUBLIC_SIZE + 66 + 16 + 4096)).
 %% @doc The arguments that are supported by the Arweave GraphQL API.
 -define(SUPPORTED_QUERY_ARGS,
     [
@@ -1838,6 +1838,20 @@ range_cursor_test() ->
         end,
         [{asc, 10, <<"9">>, <<"infinity">>}, {desc, 10, <<"11">>, <<"-1">>}]
     ).
+
+%% @doc The cross-chunk probe covers both optional fields and a full tag block.
+ml_dsa_header_test() ->
+    {ok, Fixture} = file:read_file("test/arbundles.js/ans104-item-ml-dsa-65.bin"),
+    Item = ar_bundles:deserialize(Fixture),
+    Name = binary:copy(<<"x">>, 1024),
+    Value = binary:copy(<<"y">>, 3066),
+    Tags = [{Name, Value}],
+    ?assertEqual(4096, byte_size(ar_bundles_avro:encode(Tags))),
+    Wire = ar_bundles:serialize(Item#tx{tags = Tags, avro_form = <<>>}),
+    Opts = #{ <<"store">> => hb_test_utils:test_store() },
+    Probe = binary:part(Wire, 0, ?ITEM_PROBE_LENGTH),
+    {ok, Msg} = header_message({ok, Probe}, <<"ans104@1.0">>, Opts),
+    ?assertEqual(Value, hb_maps:get(Name, Msg, undefined, Opts)).
 
 pending_offsets_page_by_cursor_test() ->
     Store = hb_test_utils:test_store(),

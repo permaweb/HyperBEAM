@@ -36,7 +36,7 @@ content digests, commitment maps, and IDs for the same input.
 - **Commitment.** An entry in a message's `commitments` map (see `message@1.0`),
   keyed by **commitment ID** and attesting to a subset of the message's keys.
   This device produces two kinds:
-  - a **signed commitment** (a `rsa-pss-sha512` signature), and
+  - a **signed commitment** (`rsa-pss-sha512` or `ml-dsa-65`), and
   - an **HMAC commitment** (a `hmac-sha256` content commitment) — the device's
     *content/unsigned* commitment, used to content-address a message.
 - **TABM (Type-Annotated Binary Message).** The flat, all-binary normal form (see
@@ -47,7 +47,7 @@ content digests, commitment maps, and IDs for the same input.
   (`from`). It is NOT itself a TABM: structured/large values may have been moved
   into a multipart body, and `signature` / `signature-input` / `content-digest`
   fields are present.
-- **Signature base.** The exact byte string that is signed (for `rsa-pss-sha512`)
+- **Signature base.** The exact byte string that is signed (for either signature algorithm)
   or HMAC'd (for `hmac-sha256`), constructed per RFC 9421 §2.5 (§5.5 below).
 - **Covered components / `committed` list.** The ordered list of field names the
   signature base covers. Two related forms exist and MUST be kept distinct:
@@ -89,9 +89,9 @@ This device is reached two ways:
 ### 3.2 Message shapes
 
 - **`commit` request** carries:
-  - `type` (REQUIRED): one of `signed`, `unsigned`, `rsa-pss-sha512`,
-    `hmac-sha256` (§4.1). `signed` is an alias for `rsa-pss-sha512`; `unsigned`
-    is an alias for `hmac-sha256`.
+  - `type` (REQUIRED): one of `signed`, `unsigned`, `rsa-pss-sha512`, `ml-dsa-65`,
+    `hmac-sha256` (§4.1). `signed` selects `ml-dsa-65` for an `mldsa@1.0`
+    wallet and `rsa-pss-sha512` otherwise. `unsigned` selects `hmac-sha256`.
   - `committed` (OPTIONAL): an explicit list (or numbered message) of AO-Core key
     names to cover. Default: derived from the base (§5.3).
   - `bundle` (OPTIONAL, default `false`): if true, the commitment is computed over
@@ -116,19 +116,19 @@ This device is reached two ways:
 - **Reads:** the TABM-form `Base`; `type`, `committed`, `bundle` and `committer`
   from `Req`.
 - **Behaviour:**
-  1. Normalise `type`: `signed` → `rsa-pss-sha512`; `unsigned` → `hmac-sha256`.
-  2. For **`rsa-pss-sha512`**:
+  1. Resolve the `signed` and `unsigned` aliases as specified in §3.2.
+  2. For **`rsa-pss-sha512`** or **`ml-dsa-65`**:
      a. The signing key is the request's `committer` (§3.2). If it has none, the
         request MUST fail: `throw({cannot_commit, {error, not_found}, Msg})`.
      b. Build the **unsigned commitment skeleton** (§5.2): `commitment-device`,
-        `type = rsa-pss-sha512`, `keyid` and `committer` (both the URI of the
+        the selected `type`, `keyid` and `committer` (both the URI of the
         request's committer, §5.7), `public-key` (the committer's `owner`, in
         base64url), and `committed` (§5.3). If the message carries a private
         `hashpath`, add it as `tag` (§5.8). If `bundle` is true, add
         `bundle = "true"`.
      c. Normalise for encoding (§5.4) to obtain the encoded message, the
         wire-form `committed` list, and the AO-Core-form `committed` list.
-     d. Build the **signature base** (§5.5) and sign it with RSA-PSS / SHA-512
+     d. Build the **signature base** (§5.5) and sign it with the selected algorithm
         (§5.6). The commitment ID is `base64url(sha256(signature))` (§5.6).
      e. Insert the commitment under that ID into `commitments`, with `signature`
         set to `base64url(signature)` and `committed` set to the **AO-Core-form**
@@ -167,6 +167,7 @@ This device is reached two ways:
      boolean result of RSA-PSS / SHA-512 verification of that signature over the
      signature base, against the commitment's `public-key`, which must be a key
      of the committer's address, of at least 2048 bits.
+     For **`ml-dsa-65`**, verify the key binding in §5.7 and the signature in §5.6.
   4. For **`hmac-sha256`**: recompute
      `base64url(HMAC-SHA256(key, signature-base))` and return whether it is
      **byte-equal** to the commitment's `signature` value.
@@ -250,7 +251,7 @@ than `committed`, `created` and `expires` are binaries.
 | Key | Present when | Value |
 |---|---|---|
 | `commitment-device` | always | `httpsig@1.0`. |
-| `type` | always | `rsa-pss-sha512` or `hmac-sha256`. |
+| `type` | always | `rsa-pss-sha512`, `ml-dsa-65` or `hmac-sha256`. |
 | `committed` | always | the **AO-Core-form** covered-key list, as a **plain ordered Erlang/AO list of key-name binaries** (e.g. `[<<"basic">>, <<"num">>]`), in covered order (§5.4). Reading `committed` from a commitment in-memory yields this LIST — NOT a numbered message. (The numbered-message form is only how a *list* is serialised when the whole message is TABM-encoded to the wire; the commitment field itself is a list.) |
 | `signature` | always | **signed:** `base64url(signature-bytes)`. **HMAC:** the 43-char base64url MAC (equal to the commitment ID). |
 | `keyid` | always | §5.7. |
@@ -378,7 +379,7 @@ The signature base is a single binary built from the wire covered list
   name order**, are `alg` and every other key of the commitment except
   `committed`, `signature`, `type`, `commitment-device`, `committer` and its
   private keys (§5.8). `alg` is always present and its value is the
-  commitment's `type` (`rsa-pss-sha512` / `hmac-sha256`); each integer value
+  commitment's `type` (§5.2); each integer value
   is an SF-integer and each other value an SF-string (§5.8). `signature` and
   `signature-input` themselves are never parameters.
 
@@ -393,6 +394,11 @@ pinned above) produce identical bases.
   (the platform RSA-PSS default). The commitment's `signature` is
   `base64url(signature-bytes)`. The commitment **ID** is
   `base64url(SHA-256(signature-bytes))` (a 43-char string).
+- **`ml-dsa-65`** signs the signature-base bytes with pure ML-DSA-65 and an empty
+  context. The raw signature is 3,309 bytes and its ID is
+  `base64url(SHA-256(signature-bytes))`. The Erlang provider must support
+  `mldsa65` (OTP 28.1 or later with OpenSSL 3.5 or later).
+  [C2SP HTTP signature profile](https://c2sp.org/httpsig-pq@v1.0.1)
 - **`hmac-sha256`:** compute `HMAC-SHA256(key, signature-base)`. The commitment's
   `signature` **and** its ID are both `base64url(mac)` (43 chars). Because the ID
   is derived from the content (via the base), the HMAC commitment is the
@@ -405,11 +411,18 @@ pinned above) produce identical bases.
 A keyid is the URI of the commitment's committer, which `hb_uri` reads to
 verify the commitment (§4.2). Its form follows the commitment `type`:
 
-- **Signed commitments** (`rsa-pss-sha512`): the keyid is the URI that
+- **RSA commitments** (`rsa-pss-sha512`): the keyid is the URI that
   `hb_committer:uri/2` gives for the signing key, `uri-did-ar-<L><B>` with type
   bits `000` for an RSA key, which holds the address
   `base64url(SHA-256(public-key))`. The raw public key (for RSA, the big-endian
   modulus bytes) is the `public-key` parameter, in base64url.
+- **ML-DSA-65 commitments** use an experimental HyperBEAM key ID. The
+  `mldsa@1.0` committer takes the 1,952-byte public key as `owner` and the
+  matching 32-byte seed as `priv/d`. Its wire `keyid` is `uri-mldsa-`
+  followed by lowercase unpadded base32 of
+  `SHA-256("ml-dsa-65" || 0x00 || owner)`. The verifier derives this ID
+  from the signed `public-key` parameter. A process that requires both RSA
+  and ML-DSA must enforce both enrolled keys and their coverage (§5.3).
 - **`hmac:constant:`** (default HMAC): the key for the HMAC is the text after
   `hmac:constant:` in the keyid. The default keyid when none is supplied is
   `hmac:constant:ao`, so the default content key is the byte string `ao`. This
@@ -422,14 +435,13 @@ verify the commitment (§4.2). Its form follows the commitment `type`:
 
 A keyid that `hb_uri` cannot read, or that is not the URI of the committer it
 reads, verifies as `false`. A `commit` whose committer cannot be read fails:
-`throw({cannot_commit, Error, Msg})` for `rsa-pss-sha512`, and
+`throw({cannot_commit, Error, Msg})` for a signed commitment, and
 `error({badmatch, Error})` for `hmac-sha256`. A `commit` of another `type`
 fails with `error(function_clause)`.
 
 The committer of an RSA, Ed25519 or ECDSA (secp256k1) key is the `did-ar@1.0`
 label of `base64url(SHA-256(public-key))`, and that of an Ethereum or Solana key
-is its `did:pkh:` URI (`hb_committer:uri/2`). RSA is the default and the only
-type produced by the `signed` alias.
+is its `did:pkh:` URI (`hb_committer:uri/2`).
 
 ### 5.8 Carried RFC 9421 parameters
 
@@ -604,7 +616,7 @@ message).
   commitments to pass.
 - **Content vs. authorship.** The HMAC (content) commitment proves **integrity /
   identity** with a shared/constant key — it is NOT a claim of authorship and
-  carries **no committer**. Only signed (`rsa-pss-sha512`) or secret-scheme
+  carries **no committer**. Only signed or secret-scheme
   commitments carry a `committer`. Consumers MUST NOT treat a constant-key HMAC
   commitment as a signature by a particular party.
 - **Coverage is explicit.** A commitment attests only to the fields in its
@@ -643,10 +655,9 @@ message).
 An implementation MUST exhibit all of the following, each observable through
 `commit` / `verify` / `id` (via `message@1.0`) or the codec:
 
-1. **Type aliasing.** `commit` with `type = signed` behaves identically to
-   `type = rsa-pss-sha512`; `type = unsigned` identically to `type = hmac-sha256`.
-2. **One commitment on sign.** A signed `commit` adds only a `rsa-pss-sha512`
-   commitment to the message, no `hmac-sha256` content commitment.
+1. **Type aliasing.** A wallet using `signed` produces the same commitment
+   type as an explicit request for its algorithm (§3.2).
+2. **One commitment on sign.** A signed `commit` adds one signature commitment.
 3. **Commitment shape.** Every commitment carries `commitment-device =
    httpsig@1.0`, `type`, `committed` (list of AO-Core key names),
    `signature`; signed commitments also carry `keyid` and `committer`; a
@@ -728,7 +739,7 @@ An implementation MUST exhibit all of the following, each observable through
   (SHA-512) with MGF1-SHA-512 per the platform default; this is not independently
   restated by RFC 9421 and SHOULD be confirmed against a cross-implementation test
   vector, since a mismatch makes signatures unverifiable across stacks.
-- **`alg` token for non-default key types.** Only `rsa-pss-sha512` and
+- **`alg` token for non-default key types.** Only `rsa-pss-sha512`, `ml-dsa-65` and
   `hmac-sha256` are emitted by this device's own `commit`. EdDSA/secp256k1 keys
   have address derivations defined here, but the exact `alg` token a signed EdDSA
   commitment would carry (and whether `verify` dispatches on it) is not exercised

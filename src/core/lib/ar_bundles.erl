@@ -10,6 +10,9 @@
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
+%% Provisional HyperBEAM wire code pending an ANS-104 allocation.
+-define(MLDSA65_CODE, 16#FF41).
+
 %%% @doc Module for creating, signing, and verifying Arweave data items and bundles.
 
 %%%===================================================================
@@ -100,6 +103,10 @@ sign_item(RawItem, Wallet = #{ <<"owner">> := Owner, <<"type">> := Type }) ->
     ar_tx:reset_ids(Item#tx{signature = Sig}).
 
 %% @doc Verify the validity of a data item.
+verify_item(#tx{signature_type = mldsa65, owner = Owner, signature = Sig})
+        when byte_size(Owner) =/= ?MLDSA65_PUBLIC_SIZE;
+             byte_size(Sig) =/= ?MLDSA65_SIGNATURE_SIZE ->
+    false;
 verify_item(DataItem) ->
     ValidID = verify_data_item_id(DataItem),
     ValidSignature = verify_data_item_signature(DataItem),
@@ -140,7 +147,9 @@ enforce_valid_tx(TX) ->
         {invalid_field, anchor, TX#tx.anchor}
     ),
     hb_util:ok_or_throw(TX,
-        hb_util:check_size(TX#tx.owner, [0, 32, 33, 42, 65, byte_size(?DEFAULT_OWNER)]),
+        hb_util:check_size(TX#tx.owner, [0, 32, 33, 42, 65, byte_size(?DEFAULT_OWNER)])
+            orelse (TX#tx.signature_type =:= mldsa65 andalso
+                hb_util:check_size(TX#tx.owner, [?MLDSA65_PUBLIC_SIZE])),
         {invalid_field, owner, TX#tx.owner}
     ),
     hb_util:ok_or_throw(TX,
@@ -148,7 +157,9 @@ enforce_valid_tx(TX) ->
         {invalid_field, target, TX#tx.target}
     ),
     hb_util:ok_or_throw(TX,
-        hb_util:check_size(TX#tx.signature, [0, 64, 65, byte_size(?DEFAULT_SIG)]),
+        hb_util:check_size(TX#tx.signature, [0, 64, 65, byte_size(?DEFAULT_SIG)])
+            orelse (TX#tx.signature_type =:= mldsa65 andalso
+                hb_util:check_size(TX#tx.signature, [?MLDSA65_SIGNATURE_SIZE])),
         {invalid_field, signature, TX#tx.signature}
     ),
     hb_util:ok_or_throw(TX,
@@ -195,7 +206,7 @@ data_item_signature_data(RawItem) ->
     ar_deep_hash:hash([
         utf8_encoded("dataitem"),
         utf8_encoded("1"),
-        utf8_encoded(get_signature_type(Item#tx.signature_type)),
+        integer_to_binary(signature_code(Item#tx.signature_type)),
         <<(Item#tx.owner)/binary>>,
         <<(Item#tx.target)/binary>>,
         <<(Item#tx.anchor)/binary>>,
@@ -203,11 +214,13 @@ data_item_signature_data(RawItem) ->
         <<(Item#tx.data)/binary>>
     ]).
 
-get_signature_type({rsa, 65537}) -> "1";
-get_signature_type({eddsa, ed25519}) -> "2";
-get_signature_type(ethereum) -> "3";
-get_signature_type(solana) -> "4";
-get_signature_type(typed_ethereum) -> "7".
+%% @doc One code selects both the wire header and the signed decimal field.
+signature_code({rsa, 65537}) -> 1;
+signature_code({eddsa, ed25519}) -> 2;
+signature_code(ethereum) -> 3;
+signature_code(solana) -> 4;
+signature_code(typed_ethereum) -> 7;
+signature_code(mldsa65) -> ?MLDSA65_CODE.
 
 %% @doc Verify the data item's ID matches the signature.
 verify_data_item_id(DataItem) ->
@@ -243,9 +256,10 @@ serialize(TX) when is_binary(TX) -> TX;
 serialize(RawTX) when is_record(RawTX, tx) ->
     true = enforce_valid_tx(RawTX),
     {_, TX} = ar_tx:serialize_data(RawTX),
+    true = valid_signature_fields(TX),
     EncodedTags = ar_bundles_avro:encode(TX#tx.tags, TX#tx.avro_form),
     <<
-        (encode_signature_type(TX#tx.signature_type))/binary,
+        (signature_code(TX#tx.signature_type)):16/little,
         (TX#tx.signature)/binary,
         (TX#tx.owner)/binary,
         (encode_optional_field(TX#tx.target))/binary,
@@ -379,31 +393,17 @@ is_serialized(#tx{
         id = ID,
         unsigned_id = UnsignedID,
         data = Data,
-        signature_type = SigType,
         signature = Sig,
         owner = Owner
-    }) when byte_size(ID) == 32, byte_size(UnsignedID) == 32,
+    } = TX) when byte_size(ID) == 32, byte_size(UnsignedID) == 32,
         is_binary(Data), is_binary(Sig), is_binary(Owner) ->
-    signature_sizes(SigType) =:= {byte_size(Sig), byte_size(Owner)};
+    valid_signature_fields(TX);
 is_serialized(_) ->
     false.
 
-%% @doc Only RSA 4096 is currently supported.
-%% Note: the signature type '1' corresponds to RSA 4096 -- but it is is written in
-%% little-endian format which is why we encode to `<<1, 0>>'.
-encode_signature_type({rsa, 65537}) ->
-    <<1, 0>>;
-encode_signature_type({eddsa, ed25519}) ->
-    <<2, 0>>;
-encode_signature_type(ethereum) ->
-    <<3, 0>>;
-encode_signature_type(solana) ->
-    <<4, 0>>;
-encode_signature_type(typed_ethereum) ->
-    <<7, 0>>;
-encode_signature_type(SigType) ->
-    ?event(warning, {error_encoding_signature_type, {sig_type, SigType}}),
-    {unsupported_tx_format, SigType}.
+%% @doc Both wire fields must occupy exactly the widths selected by the code.
+valid_signature_fields(#tx{signature_type = Type, signature = Sig, owner = Owner}) ->
+    signature_sizes(Type) =:= {byte_size(Sig), byte_size(Owner)}.
 
 %% @doc Encode an optional field (target, anchor) with a presence byte.
 encode_optional_field(<<>>) ->
@@ -568,9 +568,7 @@ decode_bundle_header(
 decode_bundle_header(_, _, _) ->
     invalid_bundle_header.
 
-%% @doc Decode the signature from a binary format. Only RSA 4096 is currently supported.
-%% Note: the signature type '1' corresponds to RSA 4096 - but it is is written in
-%% little-endian format which is why we match on `<<1, 0>>'.
+%% @doc Decode the fixed-width signature and owner selected by the wire code.
 decode_signature(<<1, 0, Signature:512/binary, Owner:512/binary, Rest/binary>>) ->
     {{rsa, 65537}, Signature, Owner, Rest};
 decode_signature(<<2, 0, Signature:64/binary, Owner:32/binary, Rest/binary>>) ->
@@ -581,6 +579,9 @@ decode_signature(<<4, 0, Signature:64/binary, Owner:32/binary, Rest/binary>>) ->
     {solana, Signature, Owner, Rest};
 decode_signature(<<7, 0, Signature:65/binary, Owner:42/binary, Rest/binary>>) ->
     {typed_ethereum, Signature, Owner, Rest};
+decode_signature(<<?MLDSA65_CODE:16/little, Signature:?MLDSA65_SIGNATURE_SIZE/binary,
+        Owner:?MLDSA65_PUBLIC_SIZE/binary, Rest/binary>>) ->
+    {mldsa65, Signature, Owner, Rest};
 decode_signature(Other) ->
     SigType = binary:part(Other, 0, 2),
     ?event(warning, {error_decoding_signature,
@@ -594,6 +595,7 @@ signature_sizes({eddsa, ed25519}) -> {64, 32};
 signature_sizes(ethereum) -> {65, 65};
 signature_sizes(solana) -> {64, 32};
 signature_sizes(typed_ethereum) -> {65, 42};
+signature_sizes(mldsa65) -> {?MLDSA65_SIGNATURE_SIZE, ?MLDSA65_PUBLIC_SIZE};
 signature_sizes(_) -> unsupported.
 
 %% @doc Decode tags from a binary format using Apache Avro, with their Avro
@@ -775,7 +777,7 @@ signature_sizes_test() ->
                 }
             )
         end,
-        [{rsa, 65537}, {eddsa, ed25519}, ethereum, solana, typed_ethereum]
+        [{rsa, 65537}, {eddsa, ed25519}, ethereum, solana, typed_ethereum, mldsa65]
     ).
 
 bundle_header_size_test() ->

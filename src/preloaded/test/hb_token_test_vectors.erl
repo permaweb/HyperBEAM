@@ -319,6 +319,60 @@ committer_client_transfer_gives_account_notices_test() ->
         {<<"sender">>, SenderURI}
     ], Notices, Opts)).
 
+%% @doc An RSA holder funds an ML-DSA account. A native DataItem from that
+%% account spends the balance through the token's ordinary scheduler.
+mldsa_transfer_test_() ->
+    case lists:member(mldsa65, crypto:supports(public_keys)) of
+        true -> {timeout, 60, fun mldsa_transfer/0};
+        false -> []
+    end.
+
+mldsa_transfer() ->
+    Opts = opts(),
+    RSA = ar_wallet:new(),
+    {ok, Vector} = file:read_file("test/httpsig-ml-dsa-65.json"),
+    #{ <<"private_key_seed_hex">> := Seed, <<"public_key_base64">> := Pub } =
+        json:decode(Vector),
+    Wallet = ar_wallet:new(mldsa65, binary:decode_hex(Seed), base64:decode(Pub)),
+    JWK = ar_wallet:to_json(Wallet),
+    PQ = ar_wallet:from_json(JWK),
+    ?assertEqual(Wallet, PQ),
+    OtherSeed = (json:decode(JWK))#{ <<"priv">> => hb_util:encode(<<0:256>>) },
+    ?assertError(invalid_key_pair, ar_wallet:from_json(hb_json:encode(OtherSeed))),
+    Lib = token_lib(),
+    Process = Lib:ledger(#{ <<"execution-device">> => <<"token@1.0">>,
+        <<"balances">> => #{ RSA => 7 }, <<"total-supply">> => 7 }, Opts),
+    ID = hb_message:id(Process, signed, Opts),
+    Apply = fun(Wallet, Fields) ->
+        Msg = Fields#{ <<"target">> => ID, <<"action">> => <<"Transfer">> },
+        Signed = hb_message:commit(Msg, Opts#{ <<"priv-wallet">> => Wallet },
+            <<"ans104@1.0">>),
+        Wire = ar_bundles:serialize(hb_message:convert(Signed, <<"ans104@1.0">>, Opts)),
+        Body = hb_message:convert(ar_bundles:deserialize(Wire),
+            <<"structured@1.0">>, <<"ans104@1.0">>, Opts),
+        {ok, Slot} = hb_ao:resolve(Process, #{ <<"path">> => <<"schedule">>,
+            <<"method">> => <<"POST">>, <<"body">> => Body }, Opts),
+        {ok, State} = hb_ao:resolve(Process, #{ <<"path">> => <<"compute">>,
+            <<"slot">> => hb_ao:get(<<"slot">>, Slot, Opts) }, Opts),
+        {Lib:balance(State, RSA, Opts), Lib:balance(State, PQ, Opts)}
+    end,
+    <<"uri-mldsa-", KeyID/binary>> = PQAddress =
+        hb_util:human_id(ar_wallet:to_address(PQ)),
+    ?assertEqual(hb:address(PQ), PQAddress),
+    ?assertEqual(hb_committer:uri(PQ, Opts), PQAddress),
+    Holder = #{ <<"priv-wallet">> => PQ },
+    ?assertEqual(PQAddress, hb_opts:committer(Holder)),
+    Names = hb_opts:identities(Opts#{ <<"identities">> => #{ <<"holder">> => Holder } }),
+    ?assertMatch(#{ <<"address">> := PQAddress }, maps:get(<<"holder">>, Names)),
+    ?assertEqual(maps:get(<<"holder">>, Names), maps:get(PQAddress, Names)),
+    ?assertEqual({3, 4}, Apply(RSA, #{ <<"quantity">> => 4,
+        <<"recipient">> => PQAddress })),
+    ?assertEqual({0, 7}, Apply(RSA, #{ <<"quantity">> => 3,
+        <<"recipient">> => <<"mldsa:", KeyID/binary>> })),
+    Spend = #{ <<"quantity">> => 3, <<"recipient">> => hb:address(RSA) },
+    ?assertEqual({0, 7}, Apply(RSA, Spend#{ <<"from">> => PQAddress })),
+    ?assertEqual({3, 4}, Apply(PQ, Spend)).
+
 balance_missing_account_returns_zero_test() ->
     Opts = opts(),
     Alice = id(<<"alice">>),

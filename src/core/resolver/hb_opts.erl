@@ -910,7 +910,7 @@ address(Default, Opts) ->
     case ?MODULE:get(priv_wallet, ?MODULE:get(address, Default, Opts), Opts) of
         undefined -> undefined;
         Address when is_binary(Address) -> hb_util:human_id(Address);
-        Wallet -> hb_util:human_id(ar_wallet:to_address(Wallet))
+        Wallet -> hb:address(Wallet)
     end.
 
 %% @doc Return the URI of the `priv-wallet' in `Opts'. Request execution `Opts'
@@ -921,7 +921,6 @@ committer(Default, Opts) ->
     Given = ?MODULE:get(committer, Default, Opts),
     case ?MODULE:get(priv_wallet, Given, Opts) of
         undefined -> undefined;
-        Committer when is_binary(Committer) -> Committer;
         Wallet -> uri(Wallet, Opts)
     end.
 

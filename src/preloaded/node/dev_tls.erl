@@ -1,4 +1,4 @@
-%%% @doc TLS certificates and domain validation for the node's RSA wallet.
+%%% @doc TLS certificates and domain validation for the selected TLS wallet.
 %%% This device supplies certificates to `hb_http_server', using the node wallet
 %%% or the named `tls/identity'. Certificates must match that wallet.
 %%%

@@ -217,29 +217,52 @@ certificate_time(Time) ->
 
 %% @doc Build SSL options only when the leaf carries the exact wallet key.
 socket_options(Wallet = #{ <<"type">> := Type = ?RSA_SIGN_TYPE },
-        [Leaf | _] = Chain) ->
+        [_ | _] = Chain) ->
     #{ <<"owner">> := N } = Wallet,
     {rsa, E} = ar_tx:deserialize_sig_type(Type),
     Key = ar_wallet:rsa_private_key(Wallet),
+    Sign = fun(Data, Digest, Options) ->
+        public_key:sign(Data, Digest, Key, Options)
+    end,
+    certificate_options(Chain, rsa_public_key(E, N),
+        #{algorithm => rsa, sign_fun => Sign});
+socket_options(Wallet = #{ <<"type">> := ?MLDSA65_SIGN_TYPE }, [_ | _] = Chain) ->
+    mldsa_options(Wallet, Chain);
+socket_options(_, _) ->
+    {error, 'unsupported-tls-wallet'}.
+
+%% @doc Bind a seed-backed ML-DSA-65 key to its certificate before serving it.
+-ifdef('id-ml-dsa-65').
+mldsa_options(Wallet = #{ <<"owner">> := Owner, <<"priv">> := #{ <<"d">> := Seed } },
+        [Leaf | _] = Chain)
+        when byte_size(Owner) =:= ?MLDSA65_PUBLIC_SIZE, byte_size(Seed) =:= 32 ->
+    try
+        % Signing verifies that the seed and advertised owner belong together.
+        _ = ar_wallet:sign(Wallet, Leaf),
+        Key = #'ML-DSAPrivateKey'{algorithm = mldsa65, seed = Seed},
+        certificate_options(Chain, #'ML-DSAPublicKey'{algorithm = mldsa65, key = Owner},
+            {'PrivateKeyInfo', public_key:der_encode('PrivateKeyInfo', Key)})
+    catch
+        error:invalid_key_pair -> {error, 'certificate-key-mismatch'};
+        error:_ -> {error, 'unsupported-tls-wallet'}
+    end;
+mldsa_options(_, _) -> {error, 'unsupported-tls-wallet'}.
+-else.
+mldsa_options(_, _) -> {error, 'unsupported-tls-wallet'}.
+-endif.
+
+%% @doc Give SSL the chain and signer whose public key matches the leaf.
+certificate_options([Leaf | _] = Chain, PublicKey, Key) ->
     try
         Certificate = public_key:pkix_decode_cert(Leaf, otp),
         TBS = Certificate#'OTPCertificate'.tbsCertificate,
         SPKI = TBS#'OTPTBSCertificate'.subjectPublicKeyInfo,
-        true = SPKI#'OTPSubjectPublicKeyInfo'.subjectPublicKey =:=
-            rsa_public_key(E, N),
-        Sign = fun(Data, Digest, Options) ->
-            public_key:sign(Data, Digest, Key, Options)
-        end,
-        {ok, [{certs_keys, [#{
-            cert => Chain,
-            key => #{algorithm => rsa, sign_fun => Sign}
-        }]}]}
+        true = SPKI#'OTPSubjectPublicKeyInfo'.subjectPublicKey =:= PublicKey,
+        {ok, [{certs_keys, [#{cert => Chain, key => Key}]}]}
     catch
         error:{badmatch, false} -> {error, 'certificate-key-mismatch'};
         _:_ -> {error, 'invalid-certificate-chain'}
-    end;
-socket_options(_, _) ->
-    {error, 'unsupported-tls-wallet'}.
+    end.
 
 rsa_public_key(E, N) ->
     #'RSAPublicKey'{

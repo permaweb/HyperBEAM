@@ -370,7 +370,7 @@ status(_M1, _M2, _Opts) ->
     Wallet = dev_scheduler_registry:get_wallet(),
     {ok,
         #{
-            <<"address">> => hb_util:human_id(ar_wallet:to_address(Wallet)),
+            <<"address">> => hb:address(Wallet),
             <<"processes">> =>
                 lists:map(
                     fun hb_util:id/1,

@@ -34,9 +34,10 @@ may have executed the request; the tunnel never retries application work.
 
 ## 2. Concepts & terminology
 
-- **Address:** a 32-byte wallet address, given as its 43-character base64url
-  form. A value that does not decode to 32 bytes is not an address.
-- **Host label:** the DNS URI of an address (`hb_committer`): 63 characters,
+- **Address:** an Arweave wallet's 43-character base64url address or an
+  ML-DSA wallet's canonical `uri-mldsa-<id>` account name.
+- **Host label:** the DNS URI of an address. An ML-DSA account name is
+  already a DNS label. An Arweave address has a 63-character label with
   `uri-did-ar-`, the 43 characters of the address in lowercase with each `_`
   given as `-`, and 9 base36 characters that restore its case and give its key
   type. An address has one label for each key type, and each decodes to the
@@ -53,7 +54,7 @@ may have executed the request; the tunnel never retries application work.
   message (the HTTP request as it was received, when the HTTP server gives it
   as the private `http-request`), checks that all of its commitments, and those
   of the messages that it contains, verify, and selects the first commitment
-  that has a `committer` whose address is an ID and whose committed keys
+  that has a `committer` with a recognized wallet address and whose committed keys
   include every required key. The signed controls are the keys that this
   commitment covers, and the **signer** is its committer's address. Keys that
   the commitment does not cover are never read. If no commitment qualifies, or

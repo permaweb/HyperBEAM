@@ -206,7 +206,7 @@ server_address(Opts) ->
     case hb_opts:get(<<"http-server">>, undefined, Opts) of
         undefined ->
             Wallet = hb_opts:get(priv_wallet, hb:wallet(), Opts),
-            hb_util:human_id(ar_wallet:to_address(Wallet));
+            hb:address(Wallet);
         Address ->
             hb_util:bin(Address)
     end.

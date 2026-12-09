@@ -119,7 +119,7 @@ add_dynamic_keys(NodeMsg) ->
                 NodeMsg;
             Wallet ->
                 %% Create a new map with address and merge it (overwriting existing)
-                Address = hb_util:human_id(ar_wallet:to_address(Wallet)),
+                Address = hb:address(Wallet),
                 NodeMsg#{
                     <<"address">> => Address,
                     <<"committer">> => hb_opts:committer(NodeMsg)

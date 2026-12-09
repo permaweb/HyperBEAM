@@ -51,7 +51,7 @@ sign_v1(TX, Wallet = #{ <<"owner">> := Owner }) ->
 %% - verify_malleabilitiy
 %% - verify_target_length
 verify(TX) ->
-    From = ar_wallet:to_address(TX#tx.owner, TX#tx.signature_type),
+    From = owner_address(TX),
     Checks = [
         {"tx_format_not_supported", TX#tx.format == 1 orelse TX#tx.format == 2},
         {"tx_signature_type_not_supported", verify_signature_type(TX)},
@@ -260,6 +260,7 @@ normalize_data_root(Item) -> Item.
 serialize_sig_type({rsa, 65537}) -> ?RSA_SIGN_TYPE;
 serialize_sig_type({ecdsa, secp256k1}) -> ?ECDSA_SIGN_TYPE;
 serialize_sig_type(?EDDSA_KEY_TYPE) -> ?EDDSA_SIGN_TYPE;
+serialize_sig_type(mldsa65) -> ?MLDSA65_SIGN_TYPE;
 serialize_sig_type(?SOLANA_KEY_TYPE) -> ?SOLANA_SIGN_TYPE;
 serialize_sig_type(?ETHEREUM_KEY_TYPE) -> ?ETHEREUM_SIGN_TYPE;
 serialize_sig_type(?TYPED_ETHEREUM_KEY_TYPE) -> ?TYPED_ETHEREUM_SIGN_TYPE;
@@ -270,6 +271,7 @@ serialize_sig_type(Type) ->
 deserialize_sig_type(?RSA_SIGN_TYPE) -> {rsa, 65537};
 deserialize_sig_type(?ECDSA_SIGN_TYPE) -> {ecdsa, secp256k1};
 deserialize_sig_type(?EDDSA_SIGN_TYPE) -> ?EDDSA_KEY_TYPE;
+deserialize_sig_type(?MLDSA65_SIGN_TYPE) -> mldsa65;
 deserialize_sig_type(?SOLANA_SIGN_TYPE) -> ?SOLANA_KEY_TYPE;
 deserialize_sig_type(?ETHEREUM_SIGN_TYPE) -> ?ETHEREUM_KEY_TYPE;
 deserialize_sig_type(?TYPED_ETHEREUM_SIGN_TYPE) -> ?TYPED_ETHEREUM_KEY_TYPE;
@@ -281,10 +283,17 @@ deserialize_sig_type(Type) ->
 %% @doc Return the transaction's owner address. Take the cached value if available.
 get_owner_address(#tx{ owner = ?DEFAULT_OWNER }) ->
     not_set;
-get_owner_address(#tx{ owner = Owner, signature_type = KeyType, owner_address = not_set }) ->
-    ar_wallet:to_address(Owner, KeyType);
+get_owner_address(TX = #tx{ owner_address = not_set }) ->
+    owner_address(TX);
 get_owner_address(#tx{ owner_address = OwnerAddress }) ->
     OwnerAddress.
+
+%% @doc Derive the owner address from the key. An ML-DSA DataItem carries
+%% the ordinary ANS-104 owner digest in its transaction record.
+owner_address(TX = #tx{ signature_type = mldsa65 }) ->
+    ar_bundles:signer(TX);
+owner_address(#tx{ owner = Owner, signature_type = KeyType }) ->
+    ar_wallet:to_address(Owner, KeyType).
 
 data_root(Bin) ->
     data_root(arweavejs, Bin).
@@ -344,6 +353,8 @@ verify_signature(TX = #tx{ signature_type = SigType }) ->
 %% @doc Generate the data segment to be signed for a given TX.
 generate_signature_data_segment(TX = #tx{ format = ans104 }) ->
     ar_bundles:data_item_signature_data(TX);
+generate_signature_data_segment(#tx{ signature_type = mldsa65 }) ->
+    error;
 generate_signature_data_segment(#tx{ format = 2 } = TX) ->
     case TX#tx.signature_type of
         {?ECDSA_SIGN_ALG, secp256k1} ->
@@ -454,6 +465,9 @@ verify_v2(#tx{ format = 2 } = TX) ->
 verify_v2(_) ->
     [].
 
+sign(#tx{ format = Format }, #{ <<"type">> := ?MLDSA65_SIGN_TYPE }, _)
+        when Format =/= ans104 ->
+    error(unsupported_tx_signature_type);
 sign(TX, Wallet = #{ <<"owner">> := Owner, <<"type">> := Type },
         SignatureDataSegment) ->
     NewTX = TX#tx{ 

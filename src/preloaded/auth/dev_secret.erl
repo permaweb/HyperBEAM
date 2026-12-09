@@ -297,7 +297,7 @@ wallet_from_key(Key) ->
 %% @doc Register a wallet on the node.
 register_wallet(Wallet, Base, Request, Opts) ->
     % Find the wallet's address.
-    Address = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    Address = hb:address(Wallet),
     % Determine how to persist the wallet.
     PersistMode = hb_ao:get(<<"persist">>, Request, <<"in-memory">>, Opts),
     % Get the authentication message from the request. If the message is a path
@@ -320,7 +320,7 @@ register_wallet(Wallet, Base, Request, Opts) ->
         end,
     AccessControl =
         BaseAccessControl#{
-            <<"wallet-address">> => hb_util:human_id(Address)
+            <<"wallet-address">> => Address
         },
     Controllers =
         hb_ao:get(<<"controllers">>, Request, default, Opts),
@@ -352,7 +352,7 @@ register_wallet(Wallet, Base, Request, Opts) ->
             WalletDetails =
                 #{
                     <<"wallet">> => ar_wallet:to_json(Wallet),
-                    <<"address">> => hb_util:human_id(Address),
+                    <<"address">> => Address,
                     <<"persist">> => PersistMode,
                     <<"access-control">> => hb_private:reset(InitializedAuthMsg),
                     <<"committer">> => Committer,
@@ -543,7 +543,7 @@ load_and_verify({wallet, WalletKey}, _Base, _Request, _Opts) ->
     Wallet = ar_wallet:from_json(WalletKey),
     {ok, #{
         <<"wallet">> => WalletKey,
-        <<"address">> => hb_util:human_id(ar_wallet:to_address(Wallet)),
+        <<"address">> => hb:address(Wallet),
         <<"persist">> => <<"client">>,
         <<"committer">> => hb_opts:committer(#{ <<"priv-wallet">> => Wallet })
     }};
@@ -1072,6 +1072,31 @@ import_wallet_with_key_test() ->
     ?assertMatch([WalletAddress], Imported),
     % Should include cookie setup from auth device.
     ?assertMatch(#{ <<"priv">> := #{ <<"cookie">> := _ } }, ImportResponse).
+
+%% @doc Restore a fresh seed-backed wallet and sign over HTTP as its owner.
+mldsa_keyfile_import_test_() ->
+    case lists:member(mldsa65, crypto:supports(public_keys)) of
+        true -> {timeout, 60, fun mldsa_keyfile_import/0};
+        false -> []
+    end.
+
+mldsa_keyfile_import() ->
+    Wallet = ar_wallet:new_keyfile(mldsa65, wallet_address),
+    Address = hb:address(Wallet),
+    try
+        Restored = ar_wallet:load_key(Address),
+        Address = hb:address(Restored),
+        Node = hb_http_server:start_node(#{}),
+        {ok, #{ <<"imported">> := [Address], <<"priv">> := Auth }} =
+            hb_http:post(Node, <<"/~secret@1.0/import">>,
+                #{ <<"key">> => hb_escape:encode_quotes(ar_wallet:to_json(Restored)) }, #{}),
+        {ok, Signed} = hb_http:post(Node, #{ <<"device">> => <<"secret@1.0">>,
+            <<"path">> => <<"//commit">>, <<"body">> => <<"test">>,
+            <<"priv">> => Auth }, #{}),
+        hb_test_utils:assert_hashpath_reply(Signed, Address, <<"test">>),
+        ?assert(hb_message:verify(Signed, [Address], #{}))
+    after file:delete(Address)
+    end.
 
 list_wallets_test() ->
     Node = hb_http_server:start_node(#{

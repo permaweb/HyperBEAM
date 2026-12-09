@@ -14,7 +14,8 @@
 %%% @doc Utilities for manipulating wallets.
 %%%
 %%% A wallet is the committer message of a key: `did-ar@1.0' for an RSA,
-%%% Ed25519 or ECDSA key, and `did-pkh@1.0' for an Ethereum or Solana key. Its
+%%% Ed25519 or ECDSA key, `did-pkh@1.0' for an Ethereum or Solana key,
+%%% and `mldsa@1.0' for an ML-DSA-65 key. Its
 %%% `owner' is the public key, its `type' is the signature type of the key,
 %%% and `d' in its `priv' message is the private key, which no ID or encoding
 %%% of the wallet includes. If the `priv' message of an RSA wallet also
@@ -34,6 +35,8 @@
 
 new() ->
     new({rsa, 65537}).
+new(mldsa65) ->
+    new_mldsa_wallet();
 new(KeyType) when KeyType =:= {rsa, 65537} orelse KeyType =:= {eddsa, ed25519} orelse KeyType =:= ethereum orelse KeyType =:= solana ->
     case request_pooled_wallet(KeyType) of
         {ok, Wallet} -> Wallet;
@@ -47,6 +50,26 @@ new(KeyType = {?ECDSA_SIGN_ALG, secp256k1}) ->
 
 new_ecdsa() ->
     new({?ECDSA_SIGN_ALG, secp256k1}).
+
+%% @doc OTP key generation returns the expanded private key. Ask OpenSSL for
+%% both PEM entries so the wallet can keep the seed required by RFC 9964.
+-ifdef('id-ml-dsa-65').
+new_mldsa_wallet() ->
+    try
+        PEM = os:cmd("openssl genpkey -algorithm ML-DSA-65 -outpubkey -"),
+        [Public, Private] = public_key:pem_decode(list_to_binary(PEM)),
+        #'ML-DSAPublicKey'{algorithm = mldsa65, key = Pub} =
+            public_key:pem_entry_decode(Public),
+        #'ML-DSAPrivateKey'{algorithm = mldsa65, seed = <<Seed:32/binary>>} =
+            public_key:pem_entry_decode(Private),
+        Wallet = new(mldsa65, Seed, Pub),
+        _ = sign(Wallet, <<>>),
+        Wallet
+    catch error:_ -> error(mldsa_keygen_failed)
+    end.
+-else.
+new_mldsa_wallet() -> error(mldsa_keygen_failed).
+-endif.
 
 %% @doc Make the wallet of a key from its type, private key and public key.
 new(KeyType, Priv, Pub) ->
@@ -63,12 +86,15 @@ new(KeyType, Priv, Pub, CRT) ->
     }.
 
 %% @doc Return the device of the committer of a key: `did-ar@1.0' for a key
-%% whose address is its SHA-256 (RSA, Ed25519 and ECDSA), else `did-pkh@1.0'.
+%% whose address is its SHA-256 (RSA, Ed25519 and ECDSA), `mldsa@1.0' for
+%% ML-DSA-65, and `did-pkh@1.0' for an Ethereum or Solana key.
 committer_device(KeyType)
         when KeyType =:= ?RSA_KEY_TYPE;
             KeyType =:= ?EDDSA_KEY_TYPE;
             KeyType =:= ?ECDSA_KEY_TYPE ->
     <<"did-ar@1.0">>;
+committer_device(mldsa65) ->
+    <<"mldsa@1.0">>;
 committer_device(_KeyType) ->
     <<"did-pkh@1.0">>.
 
@@ -173,6 +199,14 @@ sign(Wallet = #{ <<"type">> := ?ECDSA_SIGN_TYPE }, Data, _DigestType) ->
 sign(Wallet = #{ <<"type">> := ?EDDSA_SIGN_TYPE }, Data, _DigestType) ->
     #{ <<"priv">> := #{ <<"d">> := Priv } } = Wallet,
     crypto:sign(eddsa, none, Data, [Priv, ed25519]);
+sign(Key = #{ <<"type">> := ?MLDSA65_SIGN_TYPE, <<"owner">> := Owner,
+        <<"priv">> := #{ <<"d">> := Seed } }, Data, _DigestType)
+        when byte_size(Seed) =:= 32, byte_size(Owner) =:= ?MLDSA65_PUBLIC_SIZE ->
+    Sig = crypto:sign(mldsa65, none, Data, {seed, Seed}),
+    case verify(Key, Data, Sig) of
+        true -> Sig;
+        false -> error(invalid_key_pair)
+    end;
 sign(Wallet = #{ <<"type">> := ?ETHEREUM_SIGN_TYPE }, Data, _DigestType) ->
     #{ <<"priv">> := #{ <<"d">> := Priv } } = Wallet,
     secp256k1_nif:sign(Data, Priv, ethereum).
@@ -227,6 +261,13 @@ verify(#{ <<"type">> := ?EDDSA_SIGN_TYPE, <<"owner">> := Pub },
         Data, Sig, _DigestType)
         when byte_size(Pub) == 32 andalso byte_size(Sig) == 64 ->
     crypto:verify(eddsa, none, Data, Sig, [Pub, ed25519]);
+verify(#{ <<"type">> := ?MLDSA65_SIGN_TYPE, <<"owner">> := Owner },
+        Data, Sig, _DigestType) ->
+    is_binary(Owner) andalso byte_size(Owner) =:= ?MLDSA65_PUBLIC_SIZE andalso
+        is_binary(Sig) andalso byte_size(Sig) =:= ?MLDSA65_SIGNATURE_SIZE andalso
+        try crypto:verify(mldsa65, none, Data, Sig, Owner)
+        catch error:_ -> false
+        end;
 verify(#{ <<"type">> := ?ETHEREUM_SIGN_TYPE, <<"owner">> := Pub },
         Data, Sig, _DigestType) ->
     {Pass, PubExtracted} = secp256k1_nif:ecrecover(Data, Sig, ethereum),
@@ -258,7 +299,13 @@ to_pubkey(PubKey, {rsa, 65537}) ->
 
 %% @doc Generate an address from a wallet, or from a public key. A wallet's
 %% address is the address of its `owner' for its key type, which the URI of
-%% its committer holds.
+%% its committer holds. ML-DSA wallets use the canonical host-form URI.
+to_address(Wallet = #{ <<"device">> := <<"mldsa@1.0">>, <<"owner">> := Owner })
+        when is_binary(Owner), not is_map_key(<<"body">>, Wallet) ->
+    to_address(Owner, mldsa65);
+to_address(Wallet = #{ <<"device">> := <<"mldsa@1.0">> }) ->
+    {ok, Name} = hb_committer:name(hb_committer:uri(Wallet, #{})),
+    Name;
 to_address(#{ <<"owner">> := Owner, <<"type">> := Type }) ->
     to_address(Owner, ar_tx:deserialize_sig_type(Type));
 to_address(Pubkey) ->
@@ -273,6 +320,10 @@ to_address(PubKey, {?ECDSA_SIGN_ALG, secp256k1}) ->
 	hash_address(PubKey);
 to_address(PubKey, {?EDDSA_SIGN_ALG, ed25519}) ->
     to_eddsa_address(PubKey);
+to_address(PubKey, mldsa65) when byte_size(PubKey) =:= ?MLDSA65_PUBLIC_SIZE ->
+    Digest = crypto:hash(sha256, [<<"ml-dsa-65", 0>>, PubKey]),
+    ID = base32:encode(Digest, [lower, nopad]),
+    <<"uri-mldsa-", ID/binary>>;
 to_address(PubKey, solana) ->
     to_solana_address(PubKey);
 to_address(PubKey, ethereum) ->
@@ -287,38 +338,39 @@ new_keyfile(KeyType, WalletName) when is_list(WalletName) ->
 new_keyfile(KeyType, WalletName) ->
     Wallet = #{ <<"owner">> := Pub } = new(KeyType),
     Filename = wallet_filepath(WalletName, Pub, KeyType),
-    filelib:ensure_dir(Filename),
-    file:write_file(Filename, to_json(Wallet)),
+    ok = filelib:ensure_dir(Filename),
+    Suffix = hb_util:encode(crypto:strong_rand_bytes(16)),
+    Temp = Filename ++ "." ++ binary_to_list(Suffix),
+    {ok, File} = file:open(Temp, [write, binary, exclusive, raw]),
+    try
+        try
+            ok = file:change_mode(Temp, 8#600),
+            ok = file:write(File, to_json(Wallet)),
+            ok = file:sync(File)
+        after ok = file:close(File)
+        end,
+        ok = file:rename(Temp, Filename)
+    after file:delete(Temp)
+    end,
     Wallet.
 
 wallet_filepath(Wallet) ->
     filename:join([?WALLET_DIR, binary_to_list(Wallet)]).
 
-wallet_filepath2(Wallet) ->
-    filename:join([?WALLET_DIR, binary_to_list(Wallet)]).
-
-%% @doc Read the keyfile for the key with the given address from disk.
-%% Return not_found if arweave_keyfile_[addr].json or [addr].json is not found
-%% in [data_dir]/?WALLET_DIR.
+%% @doc Read a wallet saved under its address by `new_keyfile/2'.
 load_key(Addr) ->
     load_key(Addr, #{}).
 
-%% @doc Read the keyfile for the key with the given address from disk.
-%% Return not_found if arweave_keyfile_[addr].json or [addr].json is not found
-%% in [data_dir]/?WALLET_DIR.
 load_key(Addr, Opts) ->
-    Path = hb_util:encode(Addr),
-    case filelib:is_file(Path) of
-        false ->
-            Path2 = wallet_filepath2(hb_util:encode(Addr)),
-            case filelib:is_file(Path2) of
-                false ->
-                    not_found;
-                true ->
-                    load_keyfile(Path2, Opts)
-            end;
-        true ->
-            load_keyfile(Path, Opts)
+    Encoded = hb_util:encode(Addr),
+    Names =
+        case hb_committer:name(Addr) of
+            {ok, <<"uri-mldsa-", _/binary>> = Name} -> [Name, Encoded];
+            _ -> [Encoded]
+        end,
+    case lists:search(fun filelib:is_file/1, [wallet_filepath(N) || N <- Names]) of
+        {value, Path} -> load_keyfile(Path, Opts);
+        false -> not_found
     end.
 
 %% @doc Extract the public and private key from a keyfile.
@@ -332,6 +384,10 @@ load_keyfile(File, Opts) ->
     with_crt(from_json(Body, Opts)).
 
 %% @doc Convert a wallet to JSON (JWK) format
+to_json(#{ <<"type">> := ?MLDSA65_SIGN_TYPE, <<"owner">> := Pub,
+        <<"priv">> := #{ <<"d">> := Seed } }) ->
+    hb_json:encode(#{ kty => <<"AKP">>, alg => <<"ML-DSA-65">>,
+        pub => hb_util:encode(Pub), priv => hb_util:encode(Seed) });
 to_json(Wallet = #{ <<"type">> := Type = ?RSA_SIGN_TYPE }) ->
     #{ <<"owner">> := Pub, <<"priv">> := #{ <<"d">> := Priv } } = Wallet,
     {?RSA_SIGN_ALG, PublicExpnt} = ar_tx:deserialize_sig_type(Type),
@@ -374,7 +430,12 @@ from_json(JsonBinary) ->
 
 %% @doc Parse a wallet from JSON (JWK) format with options
 from_json(JsonBinary, Opts) ->
-    Key = hb_json:decode(JsonBinary),
+    from_jwk(hb_json:decode(JsonBinary), Opts).
+
+%% @doc Read the private wallet described by a decoded JWK.
+from_jwk(#{ <<"kty">> := <<"AKP">> } = Key, _Opts) ->
+    mldsa_jwk(Key);
+from_jwk(Key, Opts) ->
     {Pub, Priv, KeyType} =
         case hb_maps:get(<<"kty">>, Key, undefined, Opts) of
             <<"EC">> ->
@@ -409,6 +470,23 @@ from_json(JsonBinary, Opts) ->
             hb_maps:with(?RSA_CRT_KEYS, Key, Opts)
         ),
     new(KeyType, Priv, Pub, CRT).
+
+%% @doc Read the ML-DSA-65 public key and seed from an RFC 9964 private JWK.
+mldsa_jwk(#{ <<"alg">> := <<"ML-DSA-65">>, <<"pub">> := Pub64,
+        <<"priv">> := Seed64 }) ->
+    maybe
+        {ok, <<Pub:?MLDSA65_PUBLIC_SIZE/binary>>} ?= hb_util:safe_decode(Pub64),
+        {ok, <<Seed:32/binary>>} ?= hb_util:safe_decode(Seed64),
+        Pub64 ?= hb_util:encode(Pub),
+        Seed64 ?= hb_util:encode(Seed),
+        % Signing checks the seed against the public key before use as a wallet.
+        Wallet = new(mldsa65, Seed, Pub),
+        _ = sign(Wallet, <<>>),
+        Wallet
+    else
+        _ -> error(invalid_mldsa_key)
+    end;
+mldsa_jwk(_) -> error(invalid_mldsa_key).
 
 %% @doc Recover the public key from a signature (for ECDSA).
 %% For ECDSA transactions, the public key is not included in the transaction,
@@ -445,6 +523,8 @@ to_solana_address(PubKey) ->
 wallet_filepath(WalletName, PubKey, KeyType) ->
     wallet_filepath(wallet_name(WalletName, PubKey, KeyType)).
 
+wallet_name(wallet_address, PubKey, mldsa65) ->
+    to_address(PubKey, mldsa65);
 wallet_name(wallet_address, PubKey, KeyType) ->
     hb_util:encode(to_address(PubKey, KeyType));
 wallet_name(WalletName, _, _) ->

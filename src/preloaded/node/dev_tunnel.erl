@@ -250,8 +250,7 @@ authenticate(Req, Required, Opts) ->
                     hb_maps:to_list(
                         hb_maps:get(<<"commitments">>, Loaded, #{}, Opts)
                     ),
-                Signer <- [hb_util:committer_address(Committer)],
-                ?IS_ID(Signer),
+                {ok, Signer} <- [wallet_address(Committer)],
                 Keys <- [hb_message:committed(Loaded, [ID], Opts)],
                 Required -- Keys =:= []
             ],
@@ -328,8 +327,8 @@ target(Base, Req, Opts) ->
                     Opts
                 ),
             true = Parent =:= none orelse Suffix =:= [Parent],
-            <<"uri-did-ar-", _/binary>> = Label,
-            {ok, ID} = hb_committer:address(Label),
+            <<"uri-", _/binary>> = Label,
+            {ok, ID} = wallet_address(Label),
             ID
         catch _:_ -> none
         end,
@@ -400,13 +399,22 @@ split_path(Req, Opts) ->
         [Path] -> {Path, []}
     end.
 
-%% @doc Require a real 256-bit wallet address.
+%% @doc Use the node's wallet address for both a signed registration and
+%% a request addressed to its committer URI.
+address(Native) when is_binary(Native), byte_size(Native) =:= 32 ->
+    {ok, hb_util:human_id(Native)};
 address(Value) ->
-    try
-        Native = hb_util:native_id(Value),
-        32 = byte_size(Native),
-        {ok, hb_util:human_id(Native)}
-    catch _:_ -> bad_request(<<"Invalid tunnel address.">>)
+    case wallet_address(Value) of
+        {ok, ID} -> {ok, ID};
+        _ -> bad_request(<<"Invalid tunnel address.">>)
+    end.
+
+%% @doc An Arweave key registers its address and an ML-DSA key its full name.
+wallet_address(Value) ->
+    case hb_committer:name(Value) of
+        {ok, <<"uri-mldsa-", _/binary>> = Name} -> {ok, Name};
+        {ok, Name} -> hb_committer:address(Name);
+        Error -> Error
     end.
 
 %% @doc Read a request override before its base-message default.
@@ -459,11 +467,7 @@ integer(Value) ->
 broker(Opts) ->
     case hb_opts:get(http_server, none, Opts) of
         none ->
-            hb_util:human_id(
-                ar_wallet:to_address(
-                    hb_opts:get(priv_wallet, no_viable_wallet, Opts)
-                )
-            );
+            hb_opts:address(Opts);
         Server -> Server
     end.
 

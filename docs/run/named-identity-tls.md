@@ -1,6 +1,8 @@
 # TLS With A Shared Identity
 
-`tls/identity` selects an existing named RSA identity. It does not install a
+`tls/identity` selects an existing named identity. The ACME fleet below uses
+RSA. For an ML-DSA-65 identity, see [supplied certificates](configuring-your-machine.md#supplied-certificates-and-signing-requests).
+Selecting an identity does not install a
 key, admit a zone member, or make that identity globally trusted. With
 `tls/port`, the ordinary HTTP node starts first; HTTPS starts only after the
 identity exists and a matching certificate has been validated and saved.

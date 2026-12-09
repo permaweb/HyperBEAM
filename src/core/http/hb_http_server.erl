@@ -187,7 +187,7 @@ start_application() ->
             <<"port">> => hb_opts:get(port, 8734, Loaded)
         }
     ),
-    ServerID = hb_util:human_id(ar_wallet:to_address(PrivWallet)),
+    ServerID = hb:address(PrivWallet),
     {ok, Listener, ServerID}.
 start(Opts) ->
     application:ensure_all_started([
@@ -340,7 +340,7 @@ print_greeter(Config, PrivWallet) ->
                 leading,
                 $ % Note: Space after `$` is functional, not garbage.
             ),
-            hb_util:human_id(ar_wallet:to_address(PrivWallet)),
+            hb:address(PrivWallet),
             FormattedConfig
         ]
     ).
@@ -376,7 +376,7 @@ new_server(RawNodeMsg) ->
     hb_http:start(NodeMsg),
     init_prometheus(),
     Wallet = hb_opts:get(priv_wallet, no_wallet, NodeMsg),
-    ServerID = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    ServerID = hb:address(Wallet),
     TLS = hb_tls:config(NodeMsg),
     DefaultProtocol =
         case hb_features:http3() of
@@ -1081,7 +1081,7 @@ set_default_opts(Opts) ->
         <<"port">> => Port,
         <<"store">> => Store,
         <<"priv-wallet">> => Wallet,
-        <<"address">> => hb_util:human_id(ar_wallet:to_address(Wallet)),
+        <<"address">> => hb:address(Wallet),
         <<"committer">> => hb_opts:committer(#{ <<"priv-wallet">> => Wallet }),
         <<"force-signed">> => true
     }.

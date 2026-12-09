@@ -41,12 +41,16 @@ deserialize(TX, Req, Opts) when is_record(TX, tx) ->
     {ok, #{ _ => _ }}.
 commit(Msg, Req = #{ <<"type">> := <<"unsigned">> }, Opts) ->
     commit(Msg, Req#{ <<"type">> => <<"unsigned-sha256">> }, Opts);
+commit(Msg, Req = #{ <<"type">> := <<"signed">>,
+        <<"committer">> := #{ <<"device">> := <<"mldsa@1.0">> } }, Opts) ->
+    commit(Msg, Req#{ <<"type">> => ?MLDSA65_SIGN_TYPE }, Opts);
 commit(Msg, Req = #{ <<"type">> := <<"signed">> }, Opts) ->
     commit(Msg, Req#{ <<"type">> => ?RSA_SIGN_TYPE }, Opts);
 commit(Msg, Req = #{ <<"type">> := Type }, Opts)
         when Type =:= ?RSA_SIGN_TYPE
         orelse Type =:= ?EDDSA_SIGN_TYPE
-        orelse Type =:= ?ETHEREUM_SIGN_TYPE ->
+        orelse Type =:= ?ETHEREUM_SIGN_TYPE
+        orelse Type =:= ?MLDSA65_SIGN_TYPE ->
     % Convert the given message to an ANS-104 TX record, sign it, and convert
     % it back to a structured message.
     {ok, TX} = to(hb_private:reset(Msg), Req, Opts),
@@ -103,6 +107,8 @@ verify(Msg, Req, Opts) ->
     catch
         throw:{missing_committed_key, Key} ->
             ?event({verify, {committed_key_missing, Key}}),
+            {ok, false};
+        throw:{invalid_field, Field, _} when Field =:= owner; Field =:= signature ->
             {ok, false}
     end.
 
@@ -270,6 +276,50 @@ restore_tag_name_case_from_cache_test() ->
     ?event({restored_tx, ReadTX}),
     ?assert(hb_message:match(ReadMsg, SignedMsg)),
     ?assert(ar_bundles:verify_item(ReadTX)).
+
+%% @doc Read the ArBundles ML-DSA-65 fixture and sign through the AO codec.
+ml_dsa_65_test() ->
+    {ok, Wire} = file:read_file("test/arbundles.js/ans104-item-ml-dsa-65.bin"),
+    {ok, Vector} = file:read_file("test/httpsig-ml-dsa-65.json"),
+    #{ <<"private_key_seed_hex">> := Hex, <<"public_key_base64">> := Pub } =
+        json:decode(Vector),
+    Key = ar_wallet:new(mldsa65, binary:decode_hex(Hex), base64:decode(Pub)),
+    Opts = #{ <<"store">> => hb_test_utils:test_store() },
+    URI = hb_committer:uri(Key, Opts),
+    Item = ar_bundles:deserialize(Wire),
+    ?assertEqual(mldsa65, Item#tx.signature_type),
+    ?assertEqual(maps:get(<<"owner">>, Key), Item#tx.owner),
+    ?assertEqual(<<"uri-mldsa-",
+        "2zkm4pg3mr5qupwq77poi3celqahmpxtldl4seo5adpebyswirna">>, URI),
+    ?assertEqual(URI, ar_wallet:to_address(Item#tx.owner, mldsa65)),
+    OwnerDigest = crypto:hash(sha256, Item#tx.owner),
+    ?assertEqual(OwnerDigest, ar_bundles:signer(Item)),
+    ?assertEqual(OwnerDigest, ar_tx:get_owner_address(Item)),
+    ?assertEqual(<<"aqlbdI3D0ICyaRRsSeaG3mqKFaMnq3y8vxpAg6MK2-c">>,
+        hb_util:encode(Item#tx.id)),
+    Msg = hb_message:convert(Item, <<"structured@1.0">>, <<"ans104@1.0">>, Opts),
+    Read = hb_message:convert(Msg, <<"ans104@1.0">>, Opts),
+    ?assertEqual(Wire, ar_bundles:serialize(Read)),
+    ?assertEqual([URI], hb_message:signers(Msg, Opts)),
+    Supported = lists:member(mldsa65, crypto:supports(public_keys)),
+    ?assertEqual(Supported, hb_message:verify(Msg, [URI], Opts)),
+    ?assertNot(hb_message:verify(Msg#{ <<"app-name">> => <<"other">> }, [URI], Opts)),
+    ?assertNot(ar_bundles:verify_item(Item#tx{owner = <<0:256>>})),
+    ?assertNot(ar_bundles:verify_item(Item#tx{signature = <<0:512>>})),
+    ?assertNot(ar_tx:verify_tx_id(Item#tx.id, Item#tx{format = 2})),
+    ?assertError(unsupported_tx_signature_type, ar_tx:sign(#tx{format = 2}, Key)),
+    case Supported of
+        true ->
+            Signed = hb_message:commit(#{ <<"body">> => <<"native item">> }, Opts,
+                #{ <<"commitment-device">> => <<"ans104@1.0">>,
+                    <<"type">> => ?MLDSA65_SIGN_TYPE, <<"committer">> => Key }),
+            Written = hb_message:convert(Signed, <<"ans104@1.0">>, Opts),
+            ?assertEqual(mldsa65, Written#tx.signature_type),
+            Cold = ar_bundles:deserialize(ar_bundles:serialize(Written)),
+            ?assert(ar_bundles:verify_item(Cold)),
+            ?assert(hb_message:verify(Signed, [URI], Opts));
+        false -> ok
+    end.
 
 %% @doc Ensure that a message does not verify when the values of its committed
 %% keys differ from those of the signed item. The item's tags and fields are

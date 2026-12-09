@@ -110,6 +110,72 @@ certificate_file() ->
         hb_store:reset(Store)
     end.
 
+-ifdef('id-ml-dsa-65').
+%% @doc Serve a supplied ML-DSA leaf with a dedicated identity over hybrid TLS.
+mldsa_certificate_file_test_() ->
+    case lists:member(mldsa65, crypto:supports(public_keys)) of
+        true -> {timeout, 60, fun mldsa_certificate_file/0};
+        false -> ?_assertEqual({error, 'unsupported-tls-wallet'},
+            hb_tls:socket_options(mldsa_wallet(), [<<>>]))
+    end.
+
+mldsa_wallet() ->
+    {ok, JSON} = file:read_file("test/httpsig-ml-dsa-65.json"),
+    #{ <<"private_key_seed_hex">> := Seed, <<"public_key_base64">> := Pub } =
+        json:decode(JSON),
+    ar_wallet:new(mldsa65, binary:decode_hex(Seed), base64:decode(Pub)).
+
+mldsa_certificate_file() ->
+    Wallet = #{ <<"owner">> := Owner, <<"priv">> := #{ <<"d">> := Seed } } =
+        mldsa_wallet(),
+    Pub = #'ML-DSAPublicKey'{algorithm = mldsa65, key = Owner},
+    Key = #'ML-DSAPrivateKey'{algorithm = mldsa65, seed = Seed},
+    Certs = public_key:pkix_test_data(#{
+        root => [{key, {namedCurve, secp256r1}}, {digest, sha256}],
+        intermediates => [],
+        peer => [{key, {both, Pub, Key}}, {digest, sha256}, {extensions, [#'Extension'{
+            extnID = ?'id-ce-subjectAltName', critical = false,
+            extnValue = [{dNSName, "localhost"}]
+        }]}]
+    }),
+    Leaf = proplists:get_value(cert, Certs),
+    CAs = proplists:get_value(cacerts, Certs),
+    PEM = public_key:pem_encode([{'Certificate', Leaf, not_encrypted}]),
+    Node = ar_wallet:new(),
+    ID = hb:address(Node),
+    Path = filename:join("test", <<"tls-", ID/binary, ".pem">>),
+    Store = [hb_test_utils:test_store()],
+    try
+        ok = file:write_file(Path, PEM),
+        URL = hb_http_server:start_node(#{
+            <<"priv-wallet">> => Node, <<"port">> => 0, <<"protocol">> => http2,
+            <<"store">> => Store,
+            <<"identities">> => #{ <<"web">> => #{ <<"priv-wallet">> => Wallet } },
+            <<"tls">> => #{ <<"identity">> => <<"web">>, <<"certificate-path">> => Path }
+        }),
+        #{scheme := <<"https">>, port := Port} = uri_string:parse(URL),
+        Connect = fun() ->
+            PID = http2_connection(<<"localhost">>, Port, CAs, [
+                {versions, ['tlsv1.3']}, {supported_groups, [x25519mlkem768]},
+                {signature_algs, [mldsa65]}, {signature_algs_cert, [ecdsa_secp256r1_sha256]}
+            ]),
+            try http2_address(PID, ID) after gun:close(PID)
+            end
+        end,
+        Connect(),
+        ?assertEqual({error, 'certificate-key-mismatch'},
+            hb_tls:install(ID, Wallet, [hd(CAs)])),
+        ?assertEqual({error, 'certificate-key-mismatch'},
+            hb_tls:install(ID, Wallet#{ <<"priv">> => #{ <<"d">> => <<0:256>> } }, [Leaf])),
+        ok = hb_tls:install(ID, Wallet, [Leaf]),
+        Connect()
+    after
+        cowboy:stop_listener(ID),
+        file:delete(Path),
+        hb_store:reset(Store)
+    end.
+-endif.
+
 %% @doc Independently check the public key, signature and requested SANs.
 verify_csr(PEM, #{ <<"type">> := Type, <<"owner">> := N }) ->
     {rsa, E} = ar_tx:deserialize_sig_type(Type),
@@ -364,11 +430,13 @@ stop_dns(Port) ->
 
 %% @doc Negotiate HTTP/2 over a CA-verified TLS connection.
 http2_connection(Domain, Port, CAs) ->
+    http2_connection(Domain, Port, CAs, []).
+http2_connection(Domain, Port, CAs, TLSOpts) ->
     {ok, PID} = gun:open(hb_util:list(Domain), Port, #{
         transport => tls,
         protocols => [http2],
         retry => 0,
-        tls_opts => [{verify, verify_peer}, {cacerts, CAs}]
+        tls_opts => [{verify, verify_peer}, {cacerts, CAs} | TLSOpts]
     }),
     ?assertEqual({ok, http2}, gun:await_up(PID, 5000)),
     PID.

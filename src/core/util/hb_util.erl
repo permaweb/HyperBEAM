@@ -289,8 +289,8 @@ native_id(Bin) when is_binary(Bin) andalso byte_size(Bin) == 42 ->
     Bin.
 
 %% @doc Convert a native binary ID to a human readable ID. If the ID is already
-%% a human readable ID, it is returned as is. If it is an ethereum address, it
-%% is returned as is.
+%% a human readable ID or an Ethereum address, it is returned as is. An
+%% ML-DSA account is returned in its canonical host form.
 human_id(Bin) when is_binary(Bin) andalso byte_size(Bin) == 32 ->
     encode(Bin);
 human_id(Bin) when is_binary(Bin) andalso byte_size(Bin) == 44 ->
@@ -298,7 +298,12 @@ human_id(Bin) when is_binary(Bin) andalso byte_size(Bin) == 44 ->
 human_id(Bin) when is_binary(Bin) andalso byte_size(Bin) == 43 ->
     Bin;
 human_id(Bin) when is_binary(Bin) andalso byte_size(Bin) == 42 ->
-    Bin.
+    Bin;
+human_id(<<"mldsa:", ID:52/binary>>) ->
+    human_id(<<"uri-mldsa-", ID/binary>>);
+human_id(<<"uri-mldsa-", _:52/binary>> = Name) ->
+    {ok, Name} = hb_committer:name(Name),
+    Name.
 
 %% @doc Convert a committer to the form that Lua and AOS code read. The
 %% `did-ar@1.0' committer of an Arweave address becomes the address. Any other

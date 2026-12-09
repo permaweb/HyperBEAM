@@ -110,6 +110,10 @@
 -define(EDDSA_TYPE_BYTE, <<3>>).
 -define(EDDSA_KEY_TYPE, {?EDDSA_SIGN_ALG, ed25519}).
 
+-define(MLDSA65_SIGN_TYPE, <<"ml-dsa-65">>).
+-define(MLDSA65_PUBLIC_SIZE, 1952).
+-define(MLDSA65_SIGNATURE_SIZE, 3309).
+
 -define(SOLANA_SIGN_ALG, solana).
 -define(SOLANA_SIGN_TYPE, <<"solana">>).
 -define(SOLANA_TYPE_BYTE, <<4>>).

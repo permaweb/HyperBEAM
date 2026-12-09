@@ -248,13 +248,10 @@ device_result([{Query, Variables} | Rest], Opts) ->
 device_queries(SpecID, TrustedSigners, Opts) ->
     SignerPolicies =
         [
-            {Address, signer_valid_until_height(Signer, Opts)}
+            {hb_util:raw_address(Name), signer_valid_until_height(Signer, Opts)}
         ||
             Signer <- TrustedSigners,
-            % GraphQL finds the items of the committer of an Arweave address
-            % by the address.
-            {ok, Address} <-
-                [hb_committer:address(trusted_signer_address(Signer, Opts))]
+            {ok, Name} <- [hb_committer:name(trusted_signer_address(Signer, Opts))]
         ],
     case lists:any(fun({_Signer, Height}) -> Height =/= undefined end, SignerPolicies) of
         false ->
@@ -430,6 +427,7 @@ result_to_message(ExpectedID, Item, Opts) ->
             {65, 42} -> typed_ethereum;
             {65, _} -> ethereum;
             {512, _} -> {rsa, 65537};
+            {?MLDSA65_SIGNATURE_SIZE, ?MLDSA65_PUBLIC_SIZE} -> mldsa65;
             _ -> unsupported_tx_signature_type
         end,
     TX =
@@ -586,9 +584,10 @@ device_valid_until_height_query_test() ->
     [Alice, Bob] = [hb_util:human_id(<<N:256>>) || N <- [1, 2]],
     AliceCommitter = hb_committer:uri(Alice),
     BobCommitter = hb_committer:uri(Bob),
+    PQ = <<"mldsa:", (base32:encode(<<0:256>>, [lower, nopad]))/binary>>,
     [{BaseQuery, BaseVars}] =
-        device_queries(SpecID, [AliceCommitter, BobCommitter], #{}),
-    ?assertEqual([Alice, Bob], maps:get(<<"trusted">>, BaseVars)),
+        device_queries(SpecID, [AliceCommitter, BobCommitter, PQ], #{}),
+    ?assertEqual([Alice, Bob, hb_committer:uri(PQ)], maps:get(<<"trusted">>, BaseVars)),
     ?assertEqual(nomatch, binary:match(BaseQuery, <<"validUntilHeight">>)),
     [{AliceQuery, AliceVars}, {BobQuery, BobVars}] =
         device_queries(

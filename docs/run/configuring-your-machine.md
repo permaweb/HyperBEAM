@@ -77,12 +77,28 @@ These options control identity and security settings.
 |--------|------|---------|-------------|
 | `location_ttl` | Integer | 2419200000 | TTL of the node's location records (28 days in ms) |
 
+#### ML-DSA-65 wallets
+
+`ar_wallet:new(mldsa65)` creates a wallet in memory. To save one, use
+`ar_wallet:new_keyfile(mldsa65, "holder.json")` and restore it with
+`ar_wallet:load_keyfile("holder.json")`. Creation requires an ML-DSA-capable
+`openssl` 3.5 or later on the node's PATH. Signing, verifying and loading a
+private JWK use OTP's crypto provider. Check that
+`lists:member(mldsa65, crypto:supports(public_keys))` returns `true` on
+every node that evaluates the process.
+
+`hb:address(Wallet)` gives the receiving account for both HTTPSig and the
+experimental ML-DSA ANS-104 type `0xFF41`. On `scheduler@1.0`, an existing
+holder can transfer tokens to that account, and the new wallet can spend them.
+`arweave-scheduler@1.0` takes native Arweave transactions, which require an
+L1-supported signing key.
+
 #### TLS termination
 
-TLS is opt-in and terminates inside the BEAM using the node's RSA `priv-wallet`.
-Supply a certificate issued for that key, or use ACME to obtain and renew one
-automatically. ACME is an issuance protocol, not a certificate authority;
-Let's Encrypt is the issuer used in the examples below.
+TLS is opt-in and terminates inside the BEAM. The listener uses the node wallet
+by default. Set `tls/identity` to select an existing named identity. A supplied
+certificate can use RSA or ML-DSA-65. The built-in CSR and ACME issuance paths
+use RSA. Let's Encrypt is the issuer used in the ACME examples below.
 
 ##### Supplied certificates and signing requests
 
@@ -124,10 +140,26 @@ challenge listener or automatic renewal; replace the PEM file and restart to
 adopt a renewed certificate. `domains` is optional when loading a file, but
 provides the defaults for subsequent CSR requests.
 
-The certificate must carry the exact public key of `priv-wallet`; a different
-key or an unreadable/malformed PEM file fails startup. There is no separate
-TLS private-key file and no fallback to plaintext. If the node generates a new
-wallet on every boot, it needs a certificate issued for each new key.
+The listener checks that the leaf carries the public key of the selected wallet.
+A different key or an unreadable PEM file fails startup. Clients verify the
+hostname and certificate chain against their trust anchors.
+
+For ML-DSA-65, provision the leaf and its chain through your issuer. Install the
+matching wallet in the node's startup options and select its name. For example,
+given the 32-byte private seed and raw 1,952-byte public key:
+
+```erlang
+Wallet = ar_wallet:new(mldsa65, Seed, PublicKey),
+Identities = maps:get(<<"identities">>, Opts, #{}),
+Opts#{ <<"identities">> => Identities#{ <<"web">> => #{ <<"priv-wallet">> => Wallet } },
+       <<"tls">> => #{ <<"identity">> => <<"web">>,
+                       <<"certificate-path">> => <<"web.fullchain.pem">> } }.
+```
+
+Clients must support ML-DSA-65 in TLS 1.3 and trust the issuer. The node needs
+OTP with ML-DSA support and a compatible crypto provider. Check
+`lists:member(mldsa65, crypto:supports(public_keys))` on the deployed runtime.
+TLS group negotiation, including `x25519mlkem768`, follows the runtime defaults.
 
 ##### Automatic issuance with ACME
 

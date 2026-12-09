@@ -22,6 +22,8 @@
 %%%       its characters, 1 for a capital letter, as B is for L below. The
 %%%       EIP-55 checksum of the Ethereum address is computed again on
 %%%       reading, and the account of a Solana key is on mainnet.</li>
+%%%   <li>An ML-DSA-65 key has the URI `mldsa:<id>' in host form,
+%%%       `uri-mldsa-<id>', as given by `mldsa@1.0'.</li>
 %%%   <li>The URI of any other committer is the one that its device gives.</li>
 %%% </ul>
 %%%
@@ -69,26 +71,22 @@
 %% compares equal (see the module doc). An Arweave address, or a `did:ar:' URI
 %% of an address in either form, gives the URI of its `did-ar@1.0' committer.
 %% An Ethereum or Solana address, or a `did:pkh:' URI of its account in either
-%% form, gives the URI of its `did-pkh@1.0' committer. A query after it, such
+%% form, gives the URI of its `did-pkh@1.0' committer. An ML-DSA URI gives
+%% the host form of its `mldsa@1.0' committer. A query after it, such
 %% as the `?hint=' of a scheduler, is kept. Any other URI is returned as it
 %% is. Any other binary is not a committer: we return it as it is, so that it
 %% matches no signer, and log it as an `invalid_committer' event. Any other
 %% term is returned as it is.
 uri(Value) when is_binary(Value) ->
     [Main | Query] = binary:split(Value, <<"?">>),
-    case address(Main) of
-        {ok, Address} ->
-            with_query(encode({address, undefined}, Address), Query);
-        error ->
-            case account(Main) of
-                {ok, Account} -> with_query(account_label(Account), Query);
-                error ->
-                    case hb_uri:scheme(Value) of
-                        {ok, _Scheme, _Rest} -> Value;
-                        _ ->
-                            ?event(committer, {invalid_committer, Value}),
-                            Value
-                    end
+    case name(Main) of
+        {ok, Name} -> with_query(Name, Query);
+        {error, _} ->
+            case hb_uri:scheme(Value) of
+                {ok, _Scheme, _Rest} -> Value;
+                _ ->
+                    ?event(committer, {invalid_committer, Value}),
+                    Value
             end
     end;
 uri(Value) ->
@@ -124,17 +122,29 @@ uri(Value, _Opts) ->
 
 %% @doc Return `{ok, Name}' with the name of a committer: its URI in host form.
 %% The committer is given as a binary: an Arweave, Ethereum or Solana address,
-%% or a `did:ar:' or `did:pkh:' URI in either form. Returns `{error, Reason}'
+%% or a `did:ar:', `did:pkh:' or `mldsa:' URI in either form. Returns `{error, Reason}'
 %% for any other value, including a URI with a query. A message is not read,
 %% as its device would have to be resolved.
+name(<<"mldsa:", ID/binary>>) -> mldsa_name(ID);
+name(<<"uri-mldsa-", ID:52/binary>>) -> mldsa_name(ID);
 name(Value) when is_binary(Value) ->
-    Name = uri(Value),
-    case address(Name) =/= error orelse account(Name) =/= error of
-        true -> {ok, Name};
-        false -> {error, <<"Not the address or URI of a committer.">>}
+    case address(Value) of
+        {ok, Address} -> {ok, encode({address, undefined}, Address)};
+        error ->
+            case account(Value) of
+                {ok, Account} -> {ok, account_label(Account)};
+                error -> {error, <<"Not the address or URI of a committer.">>}
+            end
     end;
 name(_Value) ->
     {error, <<"A committer must be given as a binary.">>}.
+
+%% @doc An ML-DSA ID is the lowercase unpadded base32 of a 32-byte digest.
+mldsa_name(ID) ->
+    case re:run(ID, <<"\\A[a-z2-7]{51}[aq]\\z">>, [{capture, none}]) of
+        match -> {ok, <<"uri-mldsa-", ID/binary>>};
+        nomatch -> {error, invalid_key_id}
+    end.
 
 %% @doc Return whether a commitment's `committer', if present, is the given
 %% committer. A commitment device, such as `httpsig@1.0', builds the signature
@@ -334,6 +344,21 @@ restore_case(_Lower, _Bits, _ID) ->
     error.
 
 %%% Tests
+
+%% @doc Both ML-DSA URI forms name the same account. Hints are for routing.
+mldsa_uri_test() ->
+    ID = base32:encode(crypto:hash(sha256, <<"AO">>), [lower, nopad]),
+    URI = <<"mldsa:", ID/binary>>,
+    Host = <<"uri-mldsa-", ID/binary>>,
+    ?assertEqual({ok, Host}, name(URI)),
+    ?assertEqual({ok, Host}, name(Host)),
+    Hint = <<URI/binary, "?hint=node">>,
+    ?assertEqual(<<Host/binary, "?hint=node">>, uri(Hint)),
+    ?assertEqual(Host, uri(Hint, #{})),
+    <<Prefix:51/binary, _>> = ID,
+    lists:foreach(fun(Bad) -> ?assertMatch({error, _}, name(Bad)) end,
+        [Hint, <<"mldsa:", Prefix/binary>>, <<"uri-mldsa-", Prefix/binary, "b">>,
+            <<"mldsa:", (string:uppercase(ID))/binary>>]).
 
 %% @doc The labels of the CAIP-10 example address, with and without its key
 %% type, a random address and ID of each type, and labels in other forms.

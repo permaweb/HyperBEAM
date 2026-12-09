@@ -77,11 +77,12 @@ verify(Base, Req, RawOpts) ->
     maybe
         [] ?= missing_keys(Base, Req, Opts),
         % A `signature' is a binary: `hb_util:decode/1' takes a list too.
-        true ?= is_binary(maps:get(<<"signature">>, Req)),
-        ID = dev_httpsig_siginfo:derived_commitment_id(
-            hb_util:decode(maps:get(<<"signature">>, Req))),
+        Sig = maps:get(<<"signature">>, Req, undefined),
+        true ?= is_binary(Sig),
+        {ok, RawSig} ?= hb_util:safe_decode(Sig),
+        ID = dev_httpsig_siginfo:derived_commitment_id(RawSig),
         true ?= maps:is_key(ID, maps:get(<<"commitments">>, Base, #{})),
-        do_verify(Base, Req, Opts)
+        do_verify(Base, Req, RawSig, Opts)
     else
         Failure ->
             ?event(httpsig_verify, {verify, {invalid_commitment, Failure}}),
@@ -91,7 +92,7 @@ verify(Base, Req, RawOpts) ->
 %% @doc Verify a commitment whose committed keys the base carries. We
 %% regenerate the signature base, and the committer that the `keyid' gives
 %% verifies the signature against it.
-do_verify(Base, Req, Opts) ->
+do_verify(Base, Req, RawSig, Opts) ->
     {ok, EncMsg, EncComm, _} = normalize_for_encoding(Base, Req, Opts),
     SigBase = signature_base(EncMsg, EncComm, Opts),
     KeyID = maps:get(<<"keyid">>, Req, ?UNSIGNED_COMMITTER),
@@ -103,23 +104,39 @@ do_verify(Base, Req, Opts) ->
             {signature_base, {string, SigBase}}
         }
     ),
-    {
-        ok,
-        maps:get(<<"committer">>, Req, undefined) =:=
-            dev_httpsig_siginfo:keyid_to_committer(KeyID)
-        andalso strong_key(Req)
-        andalso committer_verifies(KeyID, SigBase, Req, Opts)
-    }.
+    maybe
+        true ?= maps:get(<<"committer">>, Req, undefined) =:=
+            dev_httpsig_siginfo:keyid_to_committer(KeyID),
+        {ok, Owner} ?= verification_owner(Req),
+        Evidence = (maps:merge(Req, Owner))#{ <<"signature">> => RawSig },
+        {ok, committer_verifies(KeyID, SigBase, Evidence, Opts)}
+    else
+        _ -> {ok, false}
+    end.
 
-%% @doc Check that a commitment uses one of this device's algorithms. An
-%% `rsa-pss-sha512' commitment must also have a `public-key' of at least 2048
-%% bits.
-strong_key(#{ <<"type">> := <<"rsa-pss-sha512">>, <<"public-key">> := Key }) ->
-    binary:decode_unsigned(hb_util:decode(Key)) >= (1 bsl 2047);
-strong_key(#{ <<"type">> := <<"hmac-sha256">> }) ->
-    true;
-strong_key(_Req) ->
-    false.
+%% @doc Decode the owner for the committer and check the algorithm's key size.
+verification_owner(#{ <<"type">> := <<"rsa-pss-sha512">>, <<"public-key">> := Key }) ->
+    maybe
+        {ok, Owner} ?= hb_util:safe_decode(Key),
+        true ?= binary:decode_unsigned(Owner) >= (1 bsl 2047),
+        {ok, #{ <<"owner">> => Owner }}
+    end;
+verification_owner(#{ <<"type">> := ?MLDSA65_SIGN_TYPE,
+        <<"keyid">> := <<"uri-mldsa-", _:52/binary>>,
+        <<"public-key">> := Key }) when is_binary(Key),
+            byte_size(Key) =:= (?MLDSA65_PUBLIC_SIZE * 8 + 5) div 6 ->
+    case hb_util:safe_decode(Key) of
+        {ok, Owner} when byte_size(Owner) =:= ?MLDSA65_PUBLIC_SIZE ->
+            {ok, #{ <<"owner">> => Owner }};
+        _ -> false
+    end;
+verification_owner(#{ <<"type">> := <<"hmac-sha256">>, <<"public-key">> := Key }) ->
+    maybe
+        {ok, Owner} ?= hb_util:safe_decode(Key),
+        {ok, #{ <<"owner">> => Owner }}
+    end;
+verification_owner(#{ <<"type">> := <<"hmac-sha256">> }) -> {ok, #{}};
+verification_owner(_) -> false.
 
 %% @doc Load the committer from a `keyid' and ask it to verify the signature of
 %% a signature base. The request is the commitment. Its `priv' message is given
@@ -129,25 +146,14 @@ strong_key(_Req) ->
 committer_verifies(KeyID, SigBase, Req, Opts) ->
     case committer(#{ <<"committer">> => KeyID }, Opts) of
         {ok, Committer, KeyID} ->
-            % The signature and the public key are base64url encoded in a
-            % commitment, so we decode them before verification. The
-            % committer checks the public key as the `owner' of the signature.
-            Raw =
-                case Req of
-                    #{ <<"public-key">> := Key } ->
-                        #{ <<"owner">> => hb_util:decode(Key) };
-                    _ -> #{}
-                end,
             % A committer refuses a commitment that keeps its device.
             Commitment = maps:remove(<<"commitment-device">>, Req),
             {ok, Verified} =
                 hb_ao:raw(
                     hb_private:set_priv(Committer, hb_private:from_message(Req)),
-                    (maps:merge(Commitment, Raw))#{
+                    Commitment#{
                         <<"path">> => <<"verify">>,
-                        <<"body">> => SigBase,
-                        <<"signature">> =>
-                            hb_util:decode(maps:get(<<"signature">>, Req))
+                        <<"body">> => SigBase
                     },
                     Opts
                 ),
@@ -209,12 +215,14 @@ is_committer(Committer, Opts) ->
 ) -> {ok, #{ _ => _ }}.
 commit(Msg, Req = #{ <<"type">> := <<"unsigned">> }, Opts) ->
     commit(Msg, Req#{ <<"type">> => <<"hmac-sha256">> }, Opts);
+commit(Msg, Req = #{ <<"type">> := <<"signed">>,
+        <<"committer">> := #{ <<"device">> := <<"mldsa@1.0">> } }, Opts) ->
+    commit(Msg, Req#{ <<"type">> => ?MLDSA65_SIGN_TYPE }, Opts);
 commit(Msg, Req = #{ <<"type">> := <<"signed">> }, Opts) ->
     commit(Msg, Req#{ <<"type">> => <<"rsa-pss-sha512">> }, Opts);
-commit(MsgToSign, Req = #{ <<"type">> := <<"rsa-pss-sha512">> }, RawOpts) ->
-    ?event(
-        {generating_rsa_pss_sha512_commitment, {msg, MsgToSign}, {req, Req}}
-    ),
+commit(MsgToSign, Req = #{ <<"type">> := Type }, RawOpts)
+        when Type =:= <<"rsa-pss-sha512">>; Type =:= ?MLDSA65_SIGN_TYPE ->
+    ?event({generating_signature_commitment, {type, Type}}),
     Opts = opts(RawOpts),
     % Find the committer of the request. Its public key is the `public-key'
     % parameter of the signature.
@@ -231,7 +239,7 @@ commit(MsgToSign, Req = #{ <<"type">> := <<"rsa-pss-sha512">> }, RawOpts) ->
         maybe_bundle_tag_commitment(
             #{
                 <<"commitment-device">> => <<"httpsig@1.0">>,
-                <<"type">> => <<"rsa-pss-sha512">>,
+                <<"type">> => Type,
                 <<"keyid">> => KeyID,
                 <<"committer">> => KeyID,
                 <<"public-key">> => hb_util:encode(Owner),
@@ -251,7 +259,7 @@ commit(MsgToSign, Req = #{ <<"type">> := <<"rsa-pss-sha512">> }, RawOpts) ->
     ?event_debug({encoded_to_httpsig_for_commitment, MsgToSign}),
     % Generate the signature base
     SignatureBase = signature_base(EncMsg, EncComm, Opts),
-    ?event_debug({rsa_signature_base, {string, SignatureBase}}),
+    ?event_debug({signature_base, {string, SignatureBase}}),
     ?event_debug({mod_committed_keys, ModCommittedKeys}),
     % Sign the signature base with the committer.
     CommitRes =
@@ -260,7 +268,7 @@ commit(MsgToSign, Req = #{ <<"type">> := <<"rsa-pss-sha512">> }, RawOpts) ->
             #{
                 <<"path">> => <<"commit">>,
                 <<"body">> => SignatureBase,
-                <<"type">> => <<"rsa-pss-sha512">>
+                <<"type">> => Type
             },
             Opts
         ),
@@ -270,8 +278,8 @@ commit(MsgToSign, Req = #{ <<"type">> := <<"rsa-pss-sha512">> }, RawOpts) ->
             CommitError -> throw({cannot_commit, CommitError, MsgToSign})
         end,
     % Generate the ID of the signature
-    ID = hb_util:human_id(crypto:hash(sha256, Signature)),
-    ?event_debug({rsa_commit, {committed, ToCommit}}),
+    ID = dev_httpsig_siginfo:derived_commitment_id(Signature),
+    ?event_debug({signed_commitment, {committed, ToCommit}}),
     % Calculate the ID and place the signature into the `commitments' key of the
     % message. After, we call `commit' again to add the hmac to the new
     % message.
@@ -881,6 +889,64 @@ public_key_hmac_is_not_authority_test() ->
         [<<"hmac:secret:", ID/binary>>],
         hb_message:signers(Committed, Opts)
     ).
+
+%% @doc Verify the published signature and read back a locally signed message.
+ml_dsa_65_test() ->
+    % The published C2SP httpsig-pq v1.0.1 vector uses its own RFC 9421 base.
+    {ok, JSON} = file:read_file("test/httpsig-ml-dsa-65.json"),
+    V = json:decode(JSON),
+    Owner = base64:decode(maps:get(<<"public_key_base64">>, V)),
+    Seed = binary:decode_hex(maps:get(<<"private_key_seed_hex">>, V)),
+    Base = base64:decode(maps:get(<<"signature_base_base64">>, V)),
+    Sig = base64:decode(maps:get(<<"deterministic_signature_base64">>, V)),
+    Key = #{ <<"device">> => <<"mldsa@1.0">>, <<"owner">> => Owner },
+    Opts = #{ <<"store">> => hb_test_utils:test_store() },
+    URI = hb_committer:uri(Key, Opts),
+    {ok, Public} = hb_uri:from(URI, Opts),
+    Verify = #{ <<"path">> => <<"verify">>, <<"type">> => <<"ml-dsa-65">>,
+        <<"owner">> => Owner, <<"body">> => Base, <<"signature">> => Sig },
+    Supported = lists:member(mldsa65, crypto:supports(public_keys)),
+    ?assertEqual({ok, Supported}, hb_ao:raw(Public, Verify, Opts)),
+    {ok, KeyID} = hb_cache:write(Key, Opts),
+    {ok, CachedKey} = hb_cache:read(KeyID, Opts),
+    ?assertEqual(URI, hb_committer:uri(CachedKey, Opts)),
+    {ok, EvidenceID} = hb_cache:write(Verify, Opts),
+    {ok, CachedEvidence} = hb_cache:read(EvidenceID, Opts),
+    ?assertEqual({ok, Supported}, hb_ao:raw(CachedKey, CachedEvidence, Opts)),
+    WrongType = Key#{ <<"type">> => ?EDDSA_SIGN_TYPE, <<"priv">> => #{ <<"d">> => Seed } },
+    ?assertEqual({ok, false}, hb_ao:raw(WrongType, Verify, Opts)),
+    ?assertMatch({error, #{ <<"error">> := <<"unsupported-key-type">> }},
+        hb_ao:raw(WrongType, Verify#{ <<"path">> => <<"commit">> }, Opts)),
+    ?assertEqual({ok, false},
+        hb_ao:raw(Public, Verify#{ <<"body">> => <<>> }, Opts)),
+    ?assertEqual({ok, false},
+        hb_ao:raw(Public, Verify#{ <<"committer">> => <<"someone-else">> }, Opts)),
+    case Supported of
+        false -> ok;
+        true ->
+            Msg = #{ <<"recipient">> => <<"bob">>, <<"quantity">> => <<"10">> },
+            Wallet = ar_wallet:new(mldsa65, Seed, Owner),
+            Signed = hb_message:commit(Msg, Opts#{ <<"priv-wallet">> => Wallet },
+                <<"httpsig@1.0">>),
+            Wire = hb_message:convert(Signed, <<"httpsig@1.0">>, Opts),
+            Input = maps:get(<<"signature-input">>, Wire),
+            ?assertNotEqual(nomatch, binary:match(Input, <<";alg=\"ml-dsa-65\"">>)),
+            Read = hb_message:convert(
+                Wire, <<"structured@1.0">>, <<"httpsig@1.0">>, Opts),
+            ?assertEqual([URI], hb_message:signers(Read, Opts)),
+            ?assert(hb_message:verify(Read, [URI], Opts)),
+            ?assertNot(hb_message:verify(
+                Read#{ <<"quantity">> => <<"11">> }, [URI], Opts)),
+            % Both signers survive the ordinary HTTP request path.
+            RSA = ar_wallet:load_keyfile("test/key-1.json"),
+            Both = hb_message:commit(Signed, Opts#{ <<"priv-wallet">> => RSA }),
+            Signers = [URI, hb_committer:uri(RSA, Opts)],
+            ?assertEqual(lists:sort(Signers), lists:sort(hb_message:signers(Both, Opts))),
+            ?assert(hb_message:verify(Both, Signers, Opts)),
+            Node = hb_http_server:start_node(#{ <<"force-signed-requests">> => true }),
+            ?assertEqual({ok, <<"10">>},
+                hb_http:request(<<"GET">>, Node, <<"//quantity">>, Both, Opts))
+    end.
 
 %% @doc HTTPSig rejects weak moduli, including zero-padded keys.
 rsa_minimum_modulus_test() ->

@@ -7,6 +7,11 @@ routing_test_() -> vector(fun routing/1).
 registration_test_() -> vector(fun registration/1).
 transport_codec_test_() -> vector(fun transport_codec/1).
 scoped_host_test_() -> vector(fun scoped_host/1).
+mldsa_routing_test_() ->
+    case lists:member(mldsa65, crypto:supports(public_keys)) of
+        true -> vector(fun mldsa_routing/1);
+        false -> []
+    end.
 host_fallthrough_test_() -> vector(fun host_fallthrough/1).
 call_wait_bound_test_() -> vector(fun call_wait_bound/1).
 request_lifecycle_test_() -> vector(fun request_lifecycle/1).
@@ -790,6 +795,13 @@ request_lifecycle(Ctx = #{
             post(Ctx, Second, BlockedPath, Request)]
     ),
     drained(Ctx).
+
+%% @doc Connect an ML-DSA node and reach it by both its address and DNS label.
+mldsa_routing(Ctx) ->
+    Node = start_node(#{ <<"priv-wallet">> => ar_wallet:new(mldsa65) }),
+    try routing(Ctx#{ first => Node })
+    after stop_node(Node)
+    end.
 
 %% @doc Route by host or address without forwarding unrelated broker requests.
 routing(Ctx = #{
