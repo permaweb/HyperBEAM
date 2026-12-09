@@ -878,7 +878,8 @@ signer_address_of_each_key_type_test() ->
             <<"ans104-item-ed25519.bin">>,
             <<"ans104-item-ethereum.bin">>,
             <<"ans104-item-typed-ethereum.bin">>,
-            <<"ans104-item-solana.bin">>
+            <<"ans104-item-solana.bin">>,
+            <<"ans104-item-ml-dsa-65.bin">>
         ]
     ),
     % A committer URI in the target or a tag is given as the raw address.

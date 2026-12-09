@@ -39,7 +39,7 @@ build(Pkgs, Wallet, Opts) ->
 %% @doc Package source groups and build a preloaded-store in `OutputDir'.
 build_groups(Groups, Wallet, OutputDir, Opts) ->
     hb_forge_seed:with_forge_bootstrap(
-        Opts,
+        Opts#{ <<"priv-wallet">> => Wallet },
         fun(SeedOpts) ->
             build_dir(
                 hb_packager:package_all(Groups, SeedOpts),
@@ -163,6 +163,32 @@ default_dir() ->
 -include_lib("eunit/include/eunit.hrl").
 
 build_signs_and_indexes_test() ->
+    build_signs_and_indexes(ar_wallet:new()).
+
+mldsa_build_signs_and_indexes_test_() ->
+    case lists:member(mldsa65, crypto:supports(public_keys)) of
+        true -> {timeout, 60, fun() ->
+            {ok, JSON} = file:read_file("test/httpsig-ml-dsa-65.json"),
+            #{ <<"private_key_seed_hex">> := Seed, <<"public_key_base64">> := Pub } =
+                json:decode(JSON),
+            build_signs_and_indexes(
+                ar_wallet:new(mldsa65, binary:decode_hex(Seed), base64:decode(Pub))
+            )
+        end};
+        false -> []
+    end.
+
+%% @doc An explicitly mapped signer can build without a matching source group.
+forge_signer_override_test() ->
+    Name = <<"local-signer@1.0">>,
+    Opts = #{ <<"priv-wallet">> => #{ <<"device">> => Name },
+        <<"forge-bootstrap">> => #{ Name => dev_did_ar } },
+    hb_forge_seed:with_forge_bootstrap(Opts, fun(SeedOpts) ->
+        ?assertEqual({ok, dev_did_ar}, hb_device_load:reference(Name, SeedOpts))
+    end).
+
+%% @doc Build a store and read the signer's name from each persisted commitment.
+build_signs_and_indexes(Wallet) ->
     Dir =
         filename:join([
             <<"/tmp">>,
@@ -181,7 +207,6 @@ build_signs_and_indexes_test() ->
                     [dev_message, dev_httpsig, dev_structured]
             }
         ),
-    Wallet = ar_wallet:new(),
     Address = hb_test_utils:committer(Wallet),
     {ok, Result} =
         build_groups(
@@ -228,19 +253,21 @@ build_signs_and_indexes_test() ->
         {error, not_found},
         hb_cache:read(<<IndexID/binary, "/type">>, NodeOpts)
     ),
-    ?assertEqual({ok, Address}, signer(Store, IndexID, NodeOpts)),
-    ?assertEqual({ok, Address}, signer(Store, SpecID, NodeOpts)),
+    ?assertEqual({ok, Address}, signer(IndexID, NodeOpts)),
+    ?assertEqual({ok, Address}, signer(SpecID, NodeOpts)),
     lists:foreach(
         fun(ImplID) ->
-            ?assertEqual({ok, Address}, signer(Store, ImplID, NodeOpts))
+            ?assertEqual({ok, Address}, signer(ImplID, NodeOpts))
         end,
         ImplIDs
     ).
 
-signer(Store, ID, Opts) ->
-    hb_cache:read(
-        <<ID/binary, "/commitments/", ID/binary, "/committer">>,
-        Opts#{ <<"store">> => [Store] }
-    ).
+%% @doc Verify the stored commitment under its recorded signer.
+signer(ID, Opts) ->
+    Path = <<ID/binary, "/commitments/", ID/binary, "/committer">>,
+    {ok, Signer} = hb_cache:read(Path, Opts),
+    {ok, Msg} = hb_cache:read(ID, Opts),
+    ?assert(hb_message:verify(Msg, [Signer], Opts)),
+    {ok, Signer}.
 
 -endif.

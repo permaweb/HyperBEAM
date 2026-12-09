@@ -4,9 +4,8 @@
 %%% its source-file message) and signing the preloaded spec/impl
 %%% messages requires the `message@1.0', `structured@1.0',
 %%% `httpsig@1.0' and commitment codec devices, as well as the committer
-%%% devices that they call: `hmac@1.0', `did-ar@1.0', and `did@1.0', which
-%%% reads `did:' URIs. At build time the Forge
-%%% compiles those few device groups from `src/preloaded' under their
+%%% devices that they call, including the signing wallet's committer. The Forge
+%%% compiles these device groups from `src/preloaded' under their
 %%% ordinary module names, loads them, and exposes a `Name => RootModule' message.
 %%%
 %%% The packager threads that message through the `forge-bootstrap' option.
@@ -21,6 +20,11 @@
 
 %% @doc The device names whose codecs the build needs.
 seed_names(Opts) ->
+    Committer =
+        case hb_opts:get(priv_wallet, undefined, Opts) of
+            #{ <<"device">> := Device } when is_binary(Device) -> Device;
+            _ -> <<"did-ar@1.0">>
+        end,
     lists:usort([
         <<"message@1.0">>,
         <<"structured@1.0">>,
@@ -28,13 +32,16 @@ seed_names(Opts) ->
         <<"hmac@1.0">>,
         <<"did@1.0">>,
         <<"did-ar@1.0">>,
+        Committer,
         hb_opts:get(commitment_device, <<"httpsig@1.0">>, Opts)
     ]).
 
 %% @doc Run `Fun(Opts')' with the seed codecs loaded and reachable
 %% through the `forge-bootstrap' option (caller-provided entries win).
 with_forge_bootstrap(Opts, Fun) ->
-    Seeds = maps:merge(seed_map(Opts), existing_seeds(Opts)),
+    Existing = existing_seeds(Opts),
+    Names = seed_names(Opts) -- maps:keys(Existing),
+    Seeds = maps:merge(seed_map(Names, Opts), Existing),
     Fun(Opts#{ <<"forge-bootstrap">> => Seeds }).
 
 existing_seeds(Opts) ->
@@ -45,8 +52,7 @@ existing_seeds(Opts) ->
 
 %% @doc Compile + load each seed device group under its ordinary names
 %% and return a `DeviceName => RootModule' map.
-seed_map(Opts) ->
-    Names = seed_names(Opts),
+seed_map(Names, Opts) ->
     Roots = [name_to_root(N) || N <- Names],
     Groups =
         hb_packager:scan(seed_dirs(Opts), #{ <<"device-roots">> => Roots }),

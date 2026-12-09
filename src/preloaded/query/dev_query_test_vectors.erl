@@ -1660,7 +1660,8 @@ transactions_owner_of_each_key_type_test_parallel() ->
                         <<"ans104-item-ed25519.bin">>,
                         <<"ans104-item-ethereum.bin">>,
                         <<"ans104-item-typed-ethereum.bin">>,
-                        <<"ans104-item-solana.bin">>
+                        <<"ans104-item-solana.bin">>,
+                        <<"ans104-item-ml-dsa-65.bin">>
                     ]
             ]
         ),
