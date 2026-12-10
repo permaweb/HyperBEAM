@@ -242,6 +242,7 @@ block_by_height_query_test_parallel() ->
             <<"store">> => [hb_test_utils:test_store()],
             <<"arweave-block-store">> => hb_test_utils:test_store(),
             <<"arweave-index-blocks">> => true,
+            <<"query-arweave-memoize-block-heights">> => true,
             <<"query-arweave-remote-block-ranges">> => false
         },
     Node = hb_http_server:start_node(Opts),
@@ -249,6 +250,8 @@ block_by_height_query_test_parallel() ->
     ?assertEqual([], hb_cache:list_numbered(<<"~arweave@2.9/block/height">>, Opts)),
     ?assertEqual([1745749, 1745750], lists:sort(hb_util:ok(
         hb_ao:resolve(<<"~arweave@2.9/block-heights">>, Opts)))),
+    ?assertMatch({ok, [_, _]}, hb_store:list(maps:get(<<"arweave-block-store">>, Opts),
+        <<"~arweave@2.9/cached-block-ranges">>, Opts)),
     Query =
         <<"""
             query {

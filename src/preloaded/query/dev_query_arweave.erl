@@ -86,11 +86,12 @@
 %%% `data.type' reads `content-type'. These projections
 %%% do not reconstruct an Arweave transaction or its original tag list.
 %%% Transaction `block' seeks the compact block index at the matched weave
-%%% position, then reads the selected header. Index misses fall back to cached
-%%% block ranges, sharing the height catalogue within the page, then remote
-%%% heights when enabled. L1 IDs resolve shared boundaries; pending positions
-%%% return null. Block metadata is prepared only for selected fields or L1
-%%% boundary checks; empty pages do not enumerate cached heights.
+%%% position, then reads the selected header. On index misses the page shares
+%%% one list of cached heights. With `query-arweave-memoize-block-heights=true'
+%%% it first seeks stored ranges and records successful local lookups.
+%%% Remote heights are tried on a local miss when enabled. L1 IDs resolve shared
+%%% boundaries. Pending positions return null. Only selected fields and L1
+%%% boundary checks need block metadata. Empty pages do not enumerate heights.
 %%%
 %%% `blocks' pages by height, descending by default or `HEIGHT_ASC', within
 %%% inclusive `height.min/max' bounds. Height enumeration defaults to zero and
@@ -105,7 +106,7 @@
 %%% Other unsupported fields may return a placeholder or a GraphQL type error.
 %%% Schema acceptance does not imply filter support.
 -module(dev_query_arweave).
--device_libraries([lib_arweave_common]).
+-device_libraries([lib_arweave_common, lib_arweave_block_ranges]).
 %%% AO-Core API:
 -export([query/4]).
 -include_lib("eunit/include/eunit.hrl").
@@ -122,8 +123,6 @@
 %% chunk: signature, owner, target, anchor and tags, which ANS-104 caps at
 %% 4 KiB.
 -define(ITEM_PROBE_LENGTH, 8192).
-%% @doc Persistent-term slot for the memoized sorted-height catalogue.
--define(BLOCK_HEIGHTS_MEMO_KEY, {?MODULE, block_heights_catalogue}).
 %% @doc The arguments that are supported by the Arweave GraphQL API.
 -define(SUPPORTED_QUERY_ARGS,
     [
@@ -677,16 +676,19 @@ resolve_match_block(Match = #{ <<"offset">> := Offset }, Opts)
         <<"tx@1.0">> -> Offset;
         _ -> Offset + 1
     end,
-    case indexed_block(Match, From, 0, Opts) of
+    case indexed_block(Match, From, Opts) of
         {ok, null} ->
             QueryOpts = case maps:is_key(<<"query-block-heights">>, Opts) of
                 true -> Opts;
                 false -> Opts#{ <<"query-block-heights">> =>
-                    memoized_block_heights(Opts) }
+                    list_to_tuple(lists:sort(cached_block_heights(Opts))) }
             end,
             Sorted = maps:get(<<"query-block-heights">>, QueryOpts),
             Result = case block_at_offset(Match, Sorted, 1, tuple_size(Sorted), QueryOpts) of
                 {ok, null} -> remote_transaction_block(Match, QueryOpts);
+                {ok, Block} ->
+                    lib_arweave_block_ranges:remember(Block, Opts),
+                    {ok, Block};
                 Found -> Found
             end,
             {Result, QueryOpts};
@@ -734,15 +736,22 @@ block_boundary(#{ <<"commitment-device">> := <<"tx@1.0">>, <<"offset">> := Offse
     is_integer(Offset) andalso (Offset =:= Start orelse Offset =:= End);
 block_boundary(_Match, _Bounds) -> false.
 
-%% @doc Seek the first candidate by end offset, then read only its header.
-%% L1s also inspect every same-end block for zero-data transaction membership.
-indexed_block(Match = #{ <<"offset">> := Offset }, From, Height, Opts) ->
+indexed_block(Match, From, Opts) ->
+    case indexed_block(compact, Match, From, 0, Opts) of
+        {ok, null} -> indexed_block(cached, Match, From, 0, Opts);
+        Result -> Result
+    end.
+
+%% @doc Verify the range and L1 membership, including shared end offsets.
+indexed_block(Source, Match = #{ <<"offset">> := Offset }, From, Height, Opts) ->
     maybe
-        {ok, [Entry]} ?= hb_ao:resolve(
-            #{ <<"path">> => <<"~arweave@2.9/blocks">>,
-                <<"weave-size">> => From, <<"height">> => Height }, Opts),
+        {ok, [Entry]} ?= block_entry(Source, From, Height, Opts),
         End = hb_maps:get(<<"weave-size">>, Entry, 0, Opts),
-        Result = read_block(hb_maps:get(<<"hash">>, Entry, not_found, Opts), Opts),
+        H = hb_maps:get(<<"height">>, Entry, 0, Opts),
+        Result = case Source of
+            compact -> read_block(hb_maps:get(<<"hash">>, Entry, not_found, Opts), Opts);
+            cached -> read_cached_block(H, Opts)
+        end,
         case Result of
             {ok, Block} ->
                 BlockEnd = hb_util:int(hb_maps:get(<<"weave-size">>, Block, 0, Opts)),
@@ -750,21 +759,26 @@ indexed_block(Match = #{ <<"offset">> := Offset }, From, Height, Opts) ->
                 case Start =< Offset andalso BlockEnd =:= End
                         andalso block_contains(Match, Block, End, Opts) of
                     true -> {ok, Block};
-                    false when End =:= Offset ->
-                        indexed_block(Match, End,
-                            hb_maps:get(<<"height">>, Entry, 0, Opts) + 1, Opts);
+                    false when End =:= Offset; Source =:= cached, BlockEnd =/= End ->
+                        indexed_block(Source, Match, End, H + 1, Opts);
                     false -> {ok, null}
                 end;
-            {error, not_found} when End =:= Offset ->
-                indexed_block(Match, End,
-                    hb_maps:get(<<"height">>, Entry, 0, Opts) + 1, Opts);
+            {error, not_found} when End =:= Offset; Source =:= cached ->
+                indexed_block(Source, Match, End, H + 1, Opts);
             {error, not_found} -> {ok, null};
+            _ when Source =:= cached -> {ok, null};
             ReadError -> ReadError
         end
     else
         {ok, []} -> {ok, null};
         Error -> Error
     end.
+
+block_entry(compact, From, Height, Opts) ->
+    hb_ao:resolve(#{ <<"path">> => <<"~arweave@2.9/blocks">>,
+        <<"weave-size">> => From, <<"height">> => Height }, Opts);
+block_entry(cached, From, Height, Opts) ->
+    lib_arweave_block_ranges:next(From, Height, Opts).
 
 %% @doc Search all heights only when the node allows remote block reads.
 remote_transaction_block(Match, Opts) ->
@@ -1011,30 +1025,6 @@ latest_cached_block(Opts) ->
 %% @doc List block heights already available in the Arweave pseudo-path cache.
 cached_block_heights(Opts) ->
     hb_util:ok(hb_ao:resolve(<<"~arweave@2.9/block-heights">>, Opts)).
-
-%% @doc Sorted cached block heights (1-indexed tuple) for the sub-floor offset
-%% search, memoized per store and rebuilt only when a block is cached.
-memoized_block_heights(Opts) ->
-    case hb_opts:get(query_arweave_memoize_block_heights, true, Opts) of
-        false -> build_block_heights(Opts);
-        _ ->
-            Store = hb_opts:get(arweave_block_store,
-                hb_opts:get(store, [], Opts), Opts),
-            Generation = hb_arweave_block_gen:generation(),
-            Memo = persistent_term:get(?BLOCK_HEIGHTS_MEMO_KEY, #{}),
-            case Memo of
-                #{ Store := {Generation, Heights} } -> Heights;
-                _ ->
-                    Heights = build_block_heights(Opts),
-                    persistent_term:put(?BLOCK_HEIGHTS_MEMO_KEY,
-                        Memo#{ Store => {Generation, Heights} }),
-                    Heights
-            end
-    end.
-
-%% @doc Build the sorted-height tuple from the cache.
-build_block_heights(Opts) ->
-    list_to_tuple(lists:sort(cached_block_heights(Opts))).
 
 %%% Index-served pages
 

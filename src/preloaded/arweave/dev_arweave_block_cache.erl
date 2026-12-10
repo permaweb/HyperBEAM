@@ -7,6 +7,7 @@
 %%% pair of independent hash and TX root. A separate height pointer selects
 %%% the canonical row; the device exposes these stored values as AO-Core messages.
 -module(dev_arweave_block_cache).
+-device_libraries([lib_arweave_block_ranges]).
 -export([latest/1, heights/1, read/2, write/3]).
 -export([path/2]).
 -export([index/2, indexed/2, blocks/2]).
@@ -87,8 +88,10 @@ write(Block, Ref, RawOpts) ->
     case Ref of
         <<"hash/", _/binary>> -> ok;
         _ ->
-            hb_cache:link(MsgID, path(Height, Opts), Opts),
-            hb_arweave_block_gen:bump()
+            maybe
+                ok ?= hb_cache:link(MsgID, path(Height, Opts), Opts),
+                lib_arweave_block_ranges:remember(Block, RawOpts)
+            end
     end,
     ?event(arweave_cache, {wrote_block, {height, Height}, {message_id, MsgID}}),
     {ok, MsgID}.
@@ -175,16 +178,8 @@ index_height(Height) ->
 
 %% @doc A composite child key preserving numeric weave-size and height order.
 index_key(End, Height) ->
-    iolist_to_binary(io_lib:format(
-        "weave-size=~20..0B&height=~20..0B", [End, Height])).
+    lib_arweave_block_ranges:index_key(End, Height).
 
 %% @doc Select the block cache's store without changing other node options.
 opts(Opts) ->
-    Opts#{
-        <<"store">> =>
-            hb_opts:get(
-                arweave_block_store,
-                hb_opts:get(store, [], hb_store:scope(Opts, local)),
-                Opts
-            )
-    }.
+    lib_arweave_block_ranges:opts(Opts).
