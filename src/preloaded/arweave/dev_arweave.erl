@@ -505,7 +505,9 @@ chunk(Base, Request, Opts) ->
         <<"GET">> -> dev_arweave_data:get_chunk(Base, Request, Opts)
     end.
 
-%% @doc Post a single chunk to the Arweave node, via its JSON encoding
+%% @doc Post a single chunk to the gateway, via its JSON encoding. The body is
+%% sent as `application/json': the gateway's `/chunk' endpoint reads the
+%% chunk's fields from the body only under that content type.
 post_chunk(_Base, Request, Opts) ->
     post_chunk(Request, Opts).
 post_chunk(Request, Opts) ->
@@ -513,6 +515,7 @@ post_chunk(Request, Opts) ->
         hb_opts:get(gateway, not_found, Opts),
         #{
             <<"path">> => <<"/chunk">>,
+            <<"content-type">> => <<"application/json">>,
             <<"body">> => hb_json:encode(Request)
         },
         Opts
@@ -1552,6 +1555,45 @@ best_response_non_map_error_round_trips_test_parallel() ->
     ?assertEqual(
         {error, FailedConnect},
         to_message(<<"/tx">>, <<"GET">>, {error, FailedConnect}, [], #{}, #{})
+    ).
+
+%% @doc A chunk posted through the device is accepted by the gateway. The
+%% chunk is the whole data of a confirmed transaction of one chunk, so its tree
+%% has one leaf and the gateway already holds the chunk.
+post_chunk_test_parallel() ->
+    Device = #{ <<"device">> => <<"arweave@2.9">> },
+    {ok, #{ <<"data">> := Data }} =
+        hb_ao:resolve(
+            Device,
+            #{
+                <<"path">> => <<"tx">>,
+                <<"tx">> => <<"ptBC0UwDmrUTBQX3MqZ1lB57ex20ygwzkjjCrQjIx3o">>,
+                <<"exclude-data">> => false
+            },
+            #{}
+        ),
+    Size = byte_size(Data),
+    {DataRoot, Tree} =
+        ar_merkle:generate_tree([{crypto:hash(sha256, Data), Size}]),
+    ?assertEqual(
+        <<"1aJNPRMlDluMIcPZzbETItP0O5n6kmQFXQoOwhLZFB0">>,
+        hb_util:encode(DataRoot)
+    ),
+    Chunk = #{
+        <<"chunk">> => hb_util:encode(Data),
+        <<"data_path">> =>
+            hb_util:encode(ar_merkle:generate_path(DataRoot, Size - 1, Tree)),
+        <<"offset">> => integer_to_binary(Size - 1),
+        <<"data_size">> => integer_to_binary(Size),
+        <<"data_root">> => hb_util:encode(DataRoot)
+    },
+    ?assertMatch(
+        {ok, _},
+        hb_ao:resolve(
+            Device,
+            Chunk#{ <<"path">> => <<"chunk">>, <<"method">> => <<"POST">> },
+            #{}
+        )
     ).
 
 empty_raw_response_test() ->
