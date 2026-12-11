@@ -6,8 +6,8 @@
 
 %% @doc Select the same store for headers, their aliases and range lookups.
 opts(Opts) ->
-    Opts#{ <<"store">> => hb_opts:get(arweave_block_store,
-        hb_opts:get(store, [], hb_store:scope(Opts, local)), Opts) }.
+    LocalStore = hb_opts:get(store, [], hb_store:scope(Opts, local)),
+    Opts#{ <<"store">> => hb_opts:get(arweave_block_store, LocalStore, Opts) }.
 
 %% @doc Preserve numeric order in a store's lexicographic child keys.
 index_key(End, Height) ->
@@ -17,10 +17,12 @@ index_key(End, Height) ->
 %% @doc Store the end and height so a lookup reads the current header.
 remember(Block, Opts) ->
     maybe
-        true ?= hb_opts:get(query_arweave_memoize_block_heights, false, Opts),
+        true ?= hb_opts:get(arweave_memoize_block_heights, false, Opts),
         StoreOpts = opts(Opts),
-        {ok, End} ?= hb_util:safe_int(hb_maps:get(<<"weave-size">>, Block, undefined, StoreOpts)),
-        {ok, Height} ?= hb_util:safe_int(hb_maps:get(<<"height">>, Block, undefined, StoreOpts)),
+        {ok, End} ?=
+            hb_util:safe_int(hb_maps:get(<<"weave-size">>, Block, undefined, StoreOpts)),
+        {ok, Height} ?=
+            hb_util:safe_int(hb_maps:get(<<"height">>, Block, undefined, StoreOpts)),
         Key = index_key(End, Height),
         hb_store:write(#{ <<?RANGES/binary, "/", Key/binary>> => <<>> }, StoreOpts)
     end.
@@ -28,9 +30,10 @@ remember(Block, Opts) ->
 %% @doc Return an empty page when the store has no usable hint.
 next(From, Height, Opts) ->
     maybe
-        true ?= hb_opts:get(query_arweave_memoize_block_heights, false, Opts),
-        {ok, [Key]} ?= hb_store:list(#{ <<"list">> => ?RANGES,
-            <<"from">> => index_key(From, Height), <<"limit">> => 1 }, opts(Opts)),
+        true ?= hb_opts:get(arweave_memoize_block_heights, false, Opts),
+        Req = #{ <<"list">> => ?RANGES, <<"from">> => index_key(From, Height),
+            <<"limit">> => 1 },
+        {ok, [Key]} ?= hb_store:list(Req, opts(Opts)),
         <<"weave-size=", End:20/binary, "&height=", H:20/binary>> ?= Key,
         {ok, BlockEnd} ?= hb_util:safe_int(End),
         {ok, BlockHeight} ?= hb_util:safe_int(H),

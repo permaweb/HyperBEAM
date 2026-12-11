@@ -86,12 +86,13 @@
 %%% `data.type' reads `content-type'. These projections
 %%% do not reconstruct an Arweave transaction or its original tag list.
 %%% Transaction `block' seeks the compact block index at the matched weave
-%%% position, then reads the selected header. On index misses the page shares
-%%% one list of cached heights. With `query-arweave-memoize-block-heights=true'
-%%% it first seeks stored ranges and records successful local lookups.
-%%% Remote heights are tried on a local miss when enabled. L1 IDs resolve shared
-%%% boundaries. Pending positions return null. Only selected fields and L1
-%%% boundary checks need block metadata. Empty pages do not enumerate heights.
+%%% position, then reads the selected header. Index misses fall back to cached
+%%% block ranges, sharing the height catalogue within the page, then remote
+%%% heights when enabled. L1 IDs resolve shared boundaries; pending positions
+%%% return null. Block metadata is prepared only for selected fields or L1
+%%% boundary checks; empty pages do not enumerate cached heights.
+%%% With `arweave-memoize-block-heights=true', a compact index miss tries stored
+%%% range hints before listing heights. A successful local fallback adds a hint.
 %%%
 %%% `blocks' pages by height, descending by default or `HEIGHT_ASC', within
 %%% inclusive `height.min/max' bounds. Height enumeration defaults to zero and
@@ -736,30 +737,39 @@ block_boundary(#{ <<"commitment-device">> := <<"tx@1.0">>, <<"offset">> := Offse
     is_integer(Offset) andalso (Offset =:= Start orelse Offset =:= End);
 block_boundary(_Match, _Bounds) -> false.
 
+%% @doc Seek the compact index first, then try local range hints on a miss.
 indexed_block(Match, From, Opts) ->
     case indexed_block(compact, Match, From, 0, Opts) of
         {ok, null} -> indexed_block(cached, Match, From, 0, Opts);
         Result -> Result
     end.
 
-%% @doc Verify the range and L1 membership, including shared end offsets.
+%% @doc Seek the first candidate by end offset, then read only its header.
+%% L1s also inspect every same-end block for zero-data transaction membership.
+%% Skip cached hints whose header is missing or has a different end offset.
 indexed_block(Source, Match = #{ <<"offset">> := Offset }, From, Height, Opts) ->
     maybe
         {ok, [Entry]} ?= block_entry(Source, From, Height, Opts),
         End = hb_maps:get(<<"weave-size">>, Entry, 0, Opts),
         H = hb_maps:get(<<"height">>, Entry, 0, Opts),
-        Result = case Source of
-            compact -> read_block(hb_maps:get(<<"hash">>, Entry, not_found, Opts), Opts);
-            cached -> read_cached_block(H, Opts)
-        end,
+        Result =
+            case Source of
+                compact ->
+                    Hash = hb_maps:get(<<"hash">>, Entry, not_found, Opts),
+                    read_block(Hash, Opts);
+                cached -> read_cached_block(H, Opts)
+            end,
         case Result of
             {ok, Block} ->
-                BlockEnd = hb_util:int(hb_maps:get(<<"weave-size">>, Block, 0, Opts)),
-                Start = BlockEnd - hb_util:int(hb_maps:get(<<"block-size">>, Block, 0, Opts)),
+                BlockEnd =
+                    hb_util:int(hb_maps:get(<<"weave-size">>, Block, 0, Opts)),
+                Size = hb_util:int(hb_maps:get(<<"block-size">>, Block, 0, Opts)),
+                Start = BlockEnd - Size,
                 case Start =< Offset andalso BlockEnd =:= End
                         andalso block_contains(Match, Block, End, Opts) of
                     true -> {ok, Block};
-                    false when End =:= Offset; Source =:= cached, BlockEnd =/= End ->
+                    false when End =:= Offset;
+                            Source =:= cached, BlockEnd =/= End ->
                         indexed_block(Source, Match, End, H + 1, Opts);
                     false -> {ok, null}
                 end;
@@ -774,9 +784,16 @@ indexed_block(Source, Match = #{ <<"offset">> := Offset }, From, Height, Opts) -
         Error -> Error
     end.
 
+%% @doc Read the first row at or after the given weave size and height.
 block_entry(compact, From, Height, Opts) ->
-    hb_ao:resolve(#{ <<"path">> => <<"~arweave@2.9/blocks">>,
-        <<"weave-size">> => From, <<"height">> => Height }, Opts);
+    hb_ao:resolve(
+        #{
+            <<"path">> => <<"~arweave@2.9/blocks">>,
+            <<"weave-size">> => From,
+            <<"height">> => Height
+        },
+        Opts
+    );
 block_entry(cached, From, Height, Opts) ->
     lib_arweave_block_ranges:next(From, Height, Opts).
 
