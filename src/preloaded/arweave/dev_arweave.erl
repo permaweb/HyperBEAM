@@ -828,11 +828,19 @@ price(Base, Request, Opts) ->
             not_found,
             Opts
         ),
+    % A `target' prices a transfer to that address, with the network's fee
+    % for a wallet that has never held AR.
+    Target =
+        case hb_maps:get(<<"target">>, Request, <<>>, Opts) of
+            <<>> -> <<>>;
+            T -> <<"/", (hb_util:bin(T))/binary>>
+        end,
     case Size of
         not_found ->
             {error, not_found};
         _ ->
-            request(<<"GET">>, <<"/price/", (hb_util:bin(Size))/binary>>, Opts)
+            request(<<"GET">>,
+                <<"/price/", (hb_util:bin(Size))/binary, Target/binary>>, Opts)
     end.
 
 -spec tx_anchor(#{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
@@ -1688,6 +1696,42 @@ post_tx_json_payload(ClientOpts) ->
     TX = hb_message:convert(Msg, <<"tx@1.0">>, <<"structured@1.0">>, ClientOpts),
     JSON = ar_tx:tx_to_json_struct(TX#tx{ data = <<>> }),
     hb_json:encode(JSON).
+
+%% @doc A chunk goes to the `gateway' as `application/json', with the chunk's
+%% fields in its JSON body.
+post_chunk_json_test() ->
+    {ok, Gateway, Handle} =
+        hb_mock_server:start([{"/chunk", chunk, {200, <<"OK">>}}]),
+    Opts = #{
+        <<"store">> => [hb_test_utils:test_store()],
+        <<"gateway">> => Gateway,
+        <<"http-client">> => httpc
+    },
+    Chunk = #{
+        <<"chunk">> => hb_util:encode(<<"data">>),
+        <<"data_path">> => hb_util:encode(<<"path">>),
+        <<"offset">> => <<"3">>,
+        <<"data_size">> => <<"4">>,
+        <<"data_root">> => hb_util:encode(<<0:256>>)
+    },
+    try
+        ?assertMatch(
+            {ok, _},
+            post_chunk(
+                Chunk#{ <<"path">> => <<"chunk">>, <<"method">> => <<"POST">> },
+                Opts
+            )
+        ),
+        [Posted] = hb_mock_server:get_requests(chunk, 1, Handle),
+        ?assertEqual(
+            <<"application/json">>,
+            maps:get(<<"content-type">>, maps:get(<<"headers">>, Posted))
+        ),
+        Body = hb_json:decode(maps:get(<<"body">>, Posted)),
+        ?assertEqual(Chunk, maps:with(maps:keys(Chunk), Body))
+    after
+        hb_mock_server:stop(Handle)
+    end.
 
 post_tx_json_request(Server, ClientOpts) ->
     Serialized = post_tx_json_payload(ClientOpts),
