@@ -61,7 +61,7 @@ These options control networking behavior and HTTP settings.
 |--------|------|---------|-------------|
 | `host` | String | "localhost" | Choice of remote node for non-local tasks |
 | `gateway` | String | "https://arweave.net" | Default gateway |
-| `bundler_ans104` | String | "https://up.arweave.net:443" | Location of ANS-104 bundler |
+| `bundler_ans104` | String or list | "https://up.arweave.net:443" | ANS-104 bundler node(s), tried in order ([shared bundlers](shared-bundler.md)) |
 | `protocol` | Atom | http2 | Protocol for HTTP requests (http1, http2, http3) |
 | `http_client` | Atom | gun | HTTP client to use (gun, httpc) |
 | `http_connect_timeout` | Integer | 5000 | HTTP connection timeout in milliseconds |

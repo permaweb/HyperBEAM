@@ -65,6 +65,10 @@ start_arweave_gateway(Responses) ->
         {"/chunk", chunk, maps:get(chunk, Responses, DefaultResponse)},
         {"/tx", tx, maps:get(tx, Responses, DefaultResponse)},
         {"/price/:size", price, maps:get(price, Responses, DefaultResponse)},
+        % A transfer's price names its target.
+        {"/price/:size/:target", price_target,
+            maps:get(price_target, Responses,
+                maps:get(price, Responses, DefaultResponse))},
         {"/tx_anchor", tx_anchor, maps:get(tx_anchor, Responses, DefaultResponse)}
     ],
     {ok, MockServer, ServerHandle} = start(Endpoints),
