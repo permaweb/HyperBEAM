@@ -221,6 +221,11 @@ may have executed the request; the tunnel never retries application work.
   | `open-client-pools` | Pools that this node runs. |
   | `open-client-workers` | Workers of those pools that are not retiring. |
   | `retiring-client-workers` | Workers that stop after their current work. |
+  | `client-pools` | One message per pool, ordered by `peer`, with `peer` and, once a worker has registered, `last-registration-status` and `last-registration-time`. |
+
+  `last-registration-status` is the HTTP status of the broker's reply to the
+  pool's last registration, or `unreachable` if the broker gave no reply.
+  `last-registration-time` is when the worker read it, in ms since the epoch.
 
 ### `connect` — start, resize or stop a pool
 

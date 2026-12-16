@@ -482,7 +482,8 @@ meter(Start, Opts) ->
 %% stops posts its last response alone. A worker whose registration the
 %% broker refuses with a 4xx waits `tunnel-refusal-retry-time' ms, then twice
 %% as long after each further refusal, up to `tunnel-refusal-retry-max' ms,
-%% until the broker accepts a registration.
+%% until the broker accepts a registration. Each worker reports the status of
+%% its last registration to the pool's `status'.
 client(Peer, Address, Stop, Opts) ->
     client(Peer, Address, Stop, none, none, Opts).
 client(_Peer, _Address, stopped, none, _Refused, _Opts) -> ok;
@@ -492,6 +493,10 @@ client(Peer, Address, Stop, Reply, Refused, Opts) ->
             client(Peer, Address, stopped, Reply, Refused, Opts)
     after 0 ->
         Answer = registration_status(Reply, Opts),
+        case Answer of
+            none -> ok;
+            _ -> dev_tunnel_server:registration(broker(Opts), Answer)
+        end,
         Refusal = is_integer(Answer) andalso Answer >= 400 andalso Answer < 500,
         Backoff =
             case {Refusal, Answer} of

@@ -1805,8 +1805,18 @@ worker_loss(Ctx = #{broker := Broker, first := First, caller := Opts}) ->
     ?assertEqual(1, writes(First)),
     drained(Ctx).
 
+%% @doc Return the status of the last registration of a node's only pool.
+last_registration(#{url := URL}, Opts) ->
+    [Pool] =
+        hb_util:message_to_ordered_list(
+            hb_maps:get(<<"client-pools">>, status(URL, Opts), Opts),
+            Opts
+        ),
+    hb_maps:get(<<"last-registration-status">>, Pool, none, Opts).
+
 %% @doc Check that a worker whose registrations the broker refuses waits twice
-%% as long after each refusal, and registers once the broker accepts it.
+%% as long after each refusal, registers once the broker accepts it, and that
+%% the node's `status' reports the status of its last registration.
 registration_refusal(#{
     broker := #{url := URL}, first := First, caller := Opts, refuse := Refuse
 }) ->
@@ -1828,8 +1838,12 @@ registration_refusal(#{
     % only `tunnel-retry-time' (1 s) would have been refused 3 or 4 times.
     timer:sleep(3_000),
     ?assertEqual(2, atomics:get(Refuse, 2)),
+    ?assertEqual(402, last_registration(First, Opts)),
     atomics:put(Refuse, 1, 0),
-    await(fun() -> registered(URL, ID, Opts) =:= 1 end).
+    await(fun() -> registered(URL, ID, Opts) =:= 1 end),
+    % The accepted registration waits `tunnel-register-timeout' (1 s), and its
+    % idle end is reported.
+    await(fun() -> last_registration(First, Opts) =:= 204 end).
 
 %% @doc Check that a broker that restarts releases its callers, and that
 %% workers register again.
