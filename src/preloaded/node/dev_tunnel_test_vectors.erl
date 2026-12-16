@@ -29,6 +29,7 @@ restart_test_() -> vector(fun restart/1).
 broker_isolation_test_() -> vector(fun broker_isolation/1).
 pool_resize_test_() -> vector(fun pool_resize/1).
 worker_loss_test_() -> vector(fun worker_loss/1).
+registration_refusal_test_() -> vector(fun registration_refusal/1).
 broker_restart_test_() -> vector(fun broker_restart/1).
 persisted_restart_test_() -> vector(fun persisted_restart/1).
 mixed_load_test_() -> vector(fun mixed_load/1).
@@ -49,16 +50,23 @@ vector(Test) ->
 %% @doc Give each HTTP node its own wallet, primary and auxiliary stores.
 setup() ->
     Reject = atomics:new(1, []),
+    Refuse = atomics:new(2, []),
     Broker =
         start_node(
             #{
                 <<"priv-test-reject-response">> => Reject,
+                <<"priv-test-refuse-register">> => Refuse,
                 <<"tunnel-response-timeout">> => 12_000,
                 <<"on">> => #{
                     <<"request">> => [
                         #{
                             <<"device">> => #{
                                 <<"request">> => fun reject_response/3
+                            }
+                        },
+                        #{
+                            <<"device">> => #{
+                                <<"request">> => fun refuse_register/3
                             }
                         },
                         #{
@@ -73,7 +81,7 @@ setup() ->
     Second = origin(),
     #{
         broker => Broker, first => First, second => Second,
-        caller => opts(), reject => Reject
+        caller => opts(), reject => Reject, refuse => Refuse
     }.
 
 %% @doc Start an origin that runs the test operations from its request hook.
@@ -381,6 +389,20 @@ reject_response(_, Hook = #{<<"request">> := Raw}, Opts) ->
             {failure, #{
                 <<"status">> => 503,
                 <<"body">> => <<"Response policy failed once.">>
+            }};
+        _ -> {ok, Hook}
+    end.
+
+%% @doc Refuse each registration with 402, as a paid broker does to a node
+%% without credit, and count it, while the test's `refuse' flag is 1.
+refuse_register(_, Hook = #{<<"request">> := Raw}, Opts) ->
+    Refuse = hb_maps:get(<<"priv-test-refuse-register">>, Opts),
+    case {hb_maps:get(<<"path">>, Raw, <<>>, Opts), atomics:get(Refuse, 1)} of
+        {<<"/~tunnel@1.0/register", _/binary>>, 1} ->
+            atomics:add(Refuse, 2, 1),
+            {error, #{
+                <<"status">> => 402,
+                <<"body">> => <<"Insufficient funds.">>
             }};
         _ -> {ok, Hook}
     end.
@@ -1782,6 +1804,32 @@ worker_loss(Ctx = #{broker := Broker, first := First, caller := Opts}) ->
     success(get(Ctx, First, <<"/~meta@1.0/info/address">>), Opts),
     ?assertEqual(1, writes(First)),
     drained(Ctx).
+
+%% @doc Check that a worker whose registrations the broker refuses waits twice
+%% as long after each refusal, and registers once the broker accepts it.
+registration_refusal(#{
+    broker := #{url := URL}, first := First, caller := Opts, refuse := Refuse
+}) ->
+    #{id := ID, opts := NodeOpts} = First,
+    atomics:put(Refuse, 1, 1),
+    {ok, _} =
+        hb_ao:resolve(
+            #{ <<"device">> => <<"tunnel@1.0">> },
+            #{
+                <<"path">> => <<"connect">>, <<"peer">> => URL,
+                <<"workers">> => 1
+            },
+            NodeOpts#{
+                <<"tunnel-refusal-retry-time">> => 2_000,
+                <<"tunnel-refusal-retry-max">> => 4_000
+            }
+        ),
+    % Refusals come at 0 s and 2 s, and the next at 6 s. A worker that waited
+    % only `tunnel-retry-time' (1 s) would have been refused 3 or 4 times.
+    timer:sleep(3_000),
+    ?assertEqual(2, atomics:get(Refuse, 2)),
+    atomics:put(Refuse, 1, 0),
+    await(fun() -> registered(URL, ID, Opts) =:= 1 end).
 
 %% @doc Check that a broker that restarts releases its callers, and that
 %% workers register again.

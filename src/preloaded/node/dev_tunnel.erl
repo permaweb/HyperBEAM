@@ -479,15 +479,26 @@ meter(Start, Opts) ->
 
 %% @doc Stop between requests. Reconnection never replays application work. A
 %% worker posts each response with its next registration, and a worker that
-%% stops posts its last response alone.
+%% stops posts its last response alone. A worker whose registration the
+%% broker refuses with a 4xx waits `tunnel-refusal-retry-time' ms, then twice
+%% as long after each further refusal, up to `tunnel-refusal-retry-max' ms,
+%% until the broker accepts a registration.
 client(Peer, Address, Stop, Opts) ->
-    client(Peer, Address, Stop, none, Opts).
-client(_Peer, _Address, stopped, none, _Opts) -> ok;
-client(Peer, Address, Stop, Reply, Opts) ->
+    client(Peer, Address, Stop, none, none, Opts).
+client(_Peer, _Address, stopped, none, _Refused, _Opts) -> ok;
+client(Peer, Address, Stop, Reply, Refused, Opts) ->
     receive
         {tunnel_client_stop, Stop} ->
-            client(Peer, Address, stopped, Reply, Opts)
+            client(Peer, Address, stopped, Reply, Refused, Opts)
     after 0 ->
+        Answer = registration_status(Reply, Opts),
+        Refusal = is_integer(Answer) andalso Answer >= 400 andalso Answer < 500,
+        Backoff =
+            case {Refusal, Answer} of
+                {true, _} -> refusal_delay(Refused, Opts);
+                {false, Code} when is_integer(Code), Code < 400 -> none;
+                _ -> Refused
+            end,
         Next = try
             Current = node_opts(Opts),
             Timeout =
@@ -594,10 +605,39 @@ client(Peer, Address, Stop, Reply, Opts) ->
         catch
             Class:Reason ->
                 ?event(tunnel, {client_failed, Class, Reason}),
-                timer:sleep(hb_opts:get(tunnel_retry_time, 1_000, Opts)),
-                none
+                {pause,
+                    case Refusal of
+                        true -> Backoff;
+                        false -> hb_opts:get(tunnel_retry_time, 1_000, Opts)
+                    end}
         end,
-        client(Peer, Address, Stop, Next, Opts)
+        case Next of
+            {pause, Time} ->
+                client(Peer, Address, pause(Time, Stop), none, Backoff, Opts);
+            _ -> client(Peer, Address, Stop, Next, Backoff, Opts)
+        end
+    end.
+
+%% @doc Return the HTTP status of a registration's reply, `unreachable' if the
+%% broker gave none, or `none' if there is no reply to read.
+registration_status(none, _Opts) -> none;
+registration_status({_, Msg} = Reply, Opts) when is_map(Msg) ->
+    hb_http:status_code(Reply, Opts);
+registration_status(_, _Opts) -> <<"unreachable">>.
+
+%% @doc Return the wait after a refused registration: the first wait, or twice
+%% the last one, up to the largest.
+refusal_delay(Last, Opts) ->
+    Max = hb_opts:get(tunnel_refusal_retry_max, 300_000, Opts),
+    case Last of
+        none -> min(hb_opts:get(tunnel_refusal_retry_time, 30_000, Opts), Max);
+        _ -> min(2 * Last, Max)
+    end.
+
+%% @doc Wait, but stop waiting when the worker is retired.
+pause(Time, Stop) ->
+    receive {tunnel_client_stop, Stop} -> stopped
+    after Time -> Stop
     end.
 
 %% @doc Execute through the node's normal HTTP request and response hooks, and

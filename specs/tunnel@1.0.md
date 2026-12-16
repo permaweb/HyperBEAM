@@ -93,6 +93,8 @@ may have executed the request; the tunnel never retries application work.
   | `tunnel-register-timeout` | `45000` | Wait of a registration, in ms. |
   | `tunnel-response-timeout` | `300000` | Wait of a caller, in ms. |
   | `tunnel-retry-time` | `1000` | Pause of a worker after a failure, in ms. |
+  | `tunnel-refusal-retry-time` | `30000` | First pause after a refused registration, in ms. |
+  | `tunnel-refusal-retry-max` | `300000` | Longest pause after a refused registration, in ms. |
   | `tunnel-max-workers` | `32` | Largest `workers` of one `connect`. |
   | `tunnel-max-client-workers` | `32` | Workers of the node, retiring included. |
   | `tunnel-client-retire-timeout` | `300000` | Deadline of a retiring worker. |
@@ -274,7 +276,12 @@ may have executed the request; the tunnel never retries application work.
      twice and three times that. A post that gets any other reply is not made
      again: a 404 after a failed post means that the broker delivered the
      response.
-  5. After any failure, wait `tunnel-retry-time` ms and continue.
+  5. After a registration that the broker refuses with a 4xx, wait
+     `tunnel-refusal-retry-time` ms, then twice as long after each further
+     refusal, up to `tunnel-refusal-retry-max` ms, and continue. A registration
+     that the broker accepts ends the refusal waits. After any other failure,
+     wait `tunnel-retry-time` ms and continue. A worker that is retired while
+     it waits stops.
 
   A worker that ends for any other reason than retirement is replaced after
   1000 ms. The request that it was executing is not dispatched again.
