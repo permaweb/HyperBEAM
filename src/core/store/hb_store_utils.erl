@@ -5,6 +5,7 @@
 -export([list_request_bounds/2, apply_list_bounds/3]).
 -export([child_prefix/1]).
 -export([immediate_children/2]).
+-export([has_id/3]).
 -include_lib("eunit/include/eunit.hrl").
 
 %% @doc The bounds of a list request as a message: the child it starts
@@ -101,6 +102,22 @@ child_prefix(Path) ->
         $/ -> Path;
         _ -> <<Path/binary, "/">>
     end.
+
+%%% Values that a store reads by their ID.
+
+%% @doc Return whether a value read by an ID has that ID. A message has its
+%% unsigned ID, the ID of each of its commitments, and the `all' ID of its
+%% commitments, as `hb_cache:write/2' links it under each of them. Return
+%% `false' if any of the message's commitments does not verify. A binary has
+%% the ID of its data.
+has_id(Msg, ID, Opts) when is_map(Msg) ->
+    lists:member(
+        hb_util:human_id(ID),
+        [hb_message:id(Msg, none, Opts), hb_message:id(Msg, all, Opts)] ++
+            hb_maps:keys(hb_maps:get(<<"commitments">>, Msg, #{}, Opts), Opts)
+    ) andalso hb_message:verify(Msg, all, Opts);
+has_id(Bin, ID, Opts) ->
+    hb_util:human_id(ID) == hb_message:id(Bin, none, Opts).
 
 %%% Tests
 
