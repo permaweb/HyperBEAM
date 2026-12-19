@@ -62,7 +62,10 @@ remote_read(Opts = #{ <<"node">> := Node }, Key) ->
             % returning the whole response to get the test-key
             Msg = without_transport_commitment(Res, Key, Opts),
             ?event(store_remote_node, {read_found, {result, Msg, response, Res}}),
-            case not ?IS_ID(Key) orelse has_id(Msg, Key, Opts) of
+            case
+                not ?IS_ID(Key) orelse
+                    hb_store_utils:has_id(Msg, Key, Opts)
+            of
                 true ->
                     maybe_cache(Opts, Msg),
                     case Key of
@@ -91,19 +94,6 @@ read(StoreOpts, #{ <<"read">> := Key }, NodeOpts) ->
         ),
         Key
     ).
-
-%% @doc Return whether a message read by an ID has that ID: its uncommitted ID,
-%% the ID of one of its commitments, or the combined ID of its commitments, as
-%% `hb_cache:write/2' links it under. Its commitments must verify, as a reply
-%% gives each one's ID as the key it is under. A binary has the ID of its data.
-has_id(Msg, ID, Opts) when is_map(Msg) ->
-    lists:member(
-        hb_util:human_id(ID),
-        [hb_message:id(Msg, none, Opts), hb_message:id(Msg, all, Opts)] ++
-            hb_maps:keys(hb_maps:get(<<"commitments">>, Msg, #{}, Opts), Opts)
-    ) andalso hb_message:verify(Msg, all, Opts);
-has_id(Bin, ID, Opts) ->
-    hb_util:human_id(ID) == hb_message:id(Bin, none, Opts).
 
 %% @doc Remove the transport commitments from the response to a read of `Key':
 %% the replying node's signature over `hashpath', and its unsigned commitment
