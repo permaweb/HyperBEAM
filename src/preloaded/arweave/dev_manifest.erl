@@ -98,12 +98,20 @@ route(Key, M1, M2, Opts) ->
 %% @doc Implement the `on/request' hook for the `manifest@1.0' device, finding
 %% requests for legacy (non-device-tagged) manifests and casting them to
 %% `manifest@1.0' before execution. Allowing `/ID/path` style access for old data.
+%% A request with the `manifest-skip' key is returned as it is, so `/ID' of a
+%% manifest gives the manifest message.
 -spec request(#{ _ => _ }, #{ body := [_], _ => _ }, #{ _ => _ }) ->
     {ok, #{ body := [_], _ => _ }}
     | {error, #{ status := integer(), body := binary() }}.
 request(Base, Req, Opts) ->
     ?event({on_req_manifest_detector, {base, Base}, {req, Req}}),
     maybe
+        false ?=
+            hb_maps:is_key(
+                <<"manifest-skip">>,
+                hb_maps:get(<<"request">>, Req, #{}, Opts),
+                Opts
+            ),
         {ok, [PrimaryMsg|Rest]} ?= hb_maps:find(<<"body">>, Req, Opts),
         {ok, Loaded} ?= load(PrimaryMsg, Opts),
         ?event(debug_manifest, {loaded, Loaded}),
@@ -322,6 +330,11 @@ resolve_test_parallel() ->
     ?assertMatch(
         {ok, #{ <<"body">> := <<"Page 1">> }},
         hb_http:get(Node, << "/ao:", LegacyManifestID/binary, "/index" >>, Opts)
+    ),
+    % A request with the `manifest-skip' key gets the manifest message.
+    ?assertMatch(
+        {ok, #{ <<"body">> := JSON }},
+        hb_http:get(Node, << ManifestID/binary, "?manifest-skip" >>, Opts)
     ),
     ok.
 
