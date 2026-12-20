@@ -35,11 +35,17 @@ read_request(_, _) -> {error, not_found}.
 %% `hb_cache:encode_value/1', so that the cache reads it back as the same
 %% binary. A `node' that starts with `/' is a path: the request is sent to the
 %% peer that the node's `routes' give for it.
+%%
+%% An ID is read from `/<ID>?manifest-skip'. The node executes nothing for
+%% that path, so it replies with the message and the commitments that it is
+%% stored with. Without the `manifest-skip' key, the `manifest@1.0' request
+%% hook of the node answers `/<ID>' of a manifest with the manifest's index.
+%% Any other key is read from `/~cache@1.0/read'.
 remote_read(Opts = #{ <<"node">> := Node }, Key) ->
     ?event(store_remote_node, {executing_read, {node, Node}, {key, Key}}),
     Path =
         case ?IS_ID(Key) of
-            true -> <<"/~cache@1.0/read=", (hb_util:human_id(Key))/binary>>;
+            true -> <<"/", (hb_util:human_id(Key))/binary, "?manifest-skip">>;
             false -> <<"/~cache@1.0/read">>
         end,
     Request = #{ <<"path">> => Path, <<"read">> => Key },
@@ -101,9 +107,11 @@ read(StoreOpts, #{ <<"read">> := Key }, NodeOpts) ->
 %% removed. If `Key' is the ID of a commitment, keep that commitment, even if
 %% it covers only `hashpath'. Remove the reply's `hashpath' with the transport
 %% commitments, unless a signed commitment covers it, or the commitment with
-%% the ID `Key' does. If no signed commitment remains, remove the
-%% `commitments' key. A reply without commitments loses its `hashpath' and
-%% `status'.
+%% the ID `Key' does. Keep the signed commitments, and the unsigned commitment
+%% with the ID `Key', unless `Key' is the unsigned ID of the message: a
+%% message that is read by its unsigned ID is returned without commitments. If
+%% no commitment remains, remove the `commitments' key. A reply without
+%% commitments loses its `hashpath' and `status'.
 without_transport_commitment(Msg = #{ <<"commitments">> := _ }, Key, Opts) ->
     ReadIDs = [hb_util:human_id(Key) || ?IS_ID(Key)],
     OwnKeys =
@@ -128,13 +136,21 @@ without_transport_commitment(Msg = #{ <<"commitments">> := _ }, Key, Opts) ->
             ),
             Opts
         ),
-    Signed =
-        hb_message:commitments(#{ <<"committer">> => '_' }, Committed, Opts),
+    Kept =
+        hb_maps:filter(
+            fun(ID, Commitment) ->
+                hb_maps:is_key(<<"committer">>, Commitment, Opts) orelse
+                    lists:member(ID, ReadIDs) andalso
+                        ID =/= hb_message:id(Committed, none, Opts)
+            end,
+            hb_maps:get(<<"commitments">>, Committed, #{}, Opts),
+            Opts
+        ),
     hb_message:without_unless_signed(
         [<<"hashpath">>] -- OwnKeys,
-        case hb_maps:size(Signed, Opts) of
+        case hb_maps:size(Kept, Opts) of
             0 -> hb_message:uncommitted(Committed, Opts);
-            _ -> Committed#{ <<"commitments">> => Signed }
+            _ -> Committed#{ <<"commitments">> => Kept }
         end,
         Opts
     );
@@ -277,6 +293,37 @@ read_test() ->
                     #{ <<"status">> => <<"pending">> },
                     #{ <<"store">> => LocalStore }
                 )
+            ),
+            #{ <<"store">> => RemoteStore }
+        )
+    ),
+    % An unsigned ANS-104 item is read by the ID of its `ans104@1.0'
+    % commitment, and keeps that commitment. The item has the commitment
+    % because its `Test-Key' tag is not lowercase.
+    Item =
+        hb_message:convert(
+            ar_bundles:new_item(
+                <<>>,
+                <<>>,
+                [{<<"Test-Key">>, <<"value">>}],
+                <<>>
+            ),
+            <<"structured@1.0">>,
+            <<"ans104@1.0">>,
+            #{}
+        ),
+    [ItemID] = maps:keys(maps:get(<<"commitments">>, Item)),
+    {ok, _} = hb_cache:write(Item, #{ <<"store">> => LocalStore }),
+    {ok, ReadItem} = hb_cache:read(ItemID, #{ <<"store">> => RemoteStore }),
+    ?assertEqual(Item, hb_cache:ensure_all_loaded(ReadItem)),
+    % A manifest is read as the manifest message, not as its index.
+    Manifest =
+        #{ <<"device">> => <<"manifest@1.0">>, <<"test-key">> => <<"value">> },
+    ?assertEqual(
+        {ok, Manifest},
+        hb_cache:read(
+            hb_util:ok(
+                hb_cache:write(Manifest, #{ <<"store">> => LocalStore })
             ),
             #{ <<"store">> => RemoteStore }
         )
