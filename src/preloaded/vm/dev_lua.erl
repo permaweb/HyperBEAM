@@ -873,6 +873,15 @@ metamethod_bound_test() ->
         trip_reason(Base, <<"missing">>, #{ <<"lua-timeout">> => 200 })
     ).
 
+%% @doc An ordinary error inside a bound is re-raised unchanged (the `after'
+%% only restores the heap flag, it does not swallow).
+bounded_rethrows_test() ->
+    Opts = #{ <<"lua-max-heap">> => 1073741824, <<"lua-timeout">> => infinity },
+    Before = erlang:process_info(self(), max_heap_size),
+    ?assertThrow(boom, bounded(fun() -> throw(boom) end, Opts)),
+    ?assertError(bad_thing, bounded(fun() -> error(bad_thing) end, Opts)),
+    ?assertEqual(Before, erlang:process_info(self(), max_heap_size)).
+
 %% @doc Resolve a key in a monitored process and return its exit reason.
 trip_reason(Base, Key, Opts) ->
     {_Pid, Ref} =
