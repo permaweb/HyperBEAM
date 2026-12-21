@@ -12,7 +12,12 @@
 %%% Hosts without a connected target pass unchanged to the next request handler.
 %%% `connect' starts, resizes or stops an outbound worker pool, for the node
 %%% itself or with the operator's signature. `status' reports waiting streams,
-%%% requests and workers for this node.
+%%% requests and workers for this node. For peer URLs listed in the origin's
+%%% `tunnel-paid-peers' option (default []), the worker signs the path of its
+%%% register and response requests so the broker can attribute their cost.
+%%% A broker refuses a register or response whose request gives an `address'
+%%% other than its signer's.
+%%% A registration waits at most the broker's `tunnel-register-timeout'.
 %%%
 %%% Application messages are loaded at their source and carried unchanged
 %%% inside signed envelopes. A response is the message that the origin's HTTP
@@ -47,6 +52,7 @@ register(_Base, Req, Opts) ->
         true ?=
             Address =:= hb_maps:get(<<"address">>, Control, none, Opts) orelse
                 denied(),
+        ok ?= own_address(Address, Req, Opts),
         wait(Address, Control, Opts)
     end.
 
@@ -58,7 +64,7 @@ wait(Address, Control, Opts) ->
         dev_tunnel_server:register(
             broker(Opts),
             Address,
-            timeout(tunnel_register_timeout, 45_000, #{}, Control, Opts)
+            register_timeout(Control, Opts)
         ),
     meter(Start, Opts),
     case Result of
@@ -79,6 +85,7 @@ response(_Base, Req, Opts) ->
                 [<<"tunnel-request-id">>, <<"result-status">>, <<"response">>],
                 Opts
             ),
+        ok ?= own_address(Address, Req, Opts),
         ID = hb_maps:get(<<"tunnel-request-id">>, Control, none, Opts),
         Response = hb_maps:get(<<"response">>, Control, none, Opts),
         {ok, accepted} ?=
@@ -234,6 +241,27 @@ connect_control(Base, Req, Opts) ->
         _ -> {ok, none, hb_maps:merge(Base, Req, Opts)}
     end.
 
+%% @doc Refuse a control whose request gives an `address' other than its
+%% signer's, signed or not. Request hooks that price or exempt a control by its
+%% `address', such as `p4@1.0' route templates, read the request as it arrived.
+own_address(Signer, Req, Opts) ->
+    Given =
+        [
+            Address
+        ||
+            Msg <- [Req, hb_private:get(<<"http-request">>, Req, Req, Opts)],
+            Address <- [hb_maps:get(<<"address">>, Msg, none, Opts)],
+            Address =/= none
+        ],
+    case lists:all(fun(Address) -> Address =:= Signer end, Given) of
+        true -> ok;
+        false ->
+            {error, #{
+                <<"status">> => 403,
+                <<"body">> => <<"A tunnel control's address must be its signer's.">>
+            }}
+    end.
+
 %% @doc Select a signed envelope covering all required controls. Unsigned
 %% additions cannot change its peer, worker count, request ID or payload.
 authenticate(Req, Required, Opts) ->
@@ -285,6 +313,24 @@ sign(Message, Opts) ->
             <<"bundle">> => true
         }
     ).
+
+%% @doc Commit the HTTP path when sending a control to a selected paid peer.
+sign_control(Peer, Path, Message, Opts) ->
+    case lists:member(Peer, paid_peers(Opts)) of
+        true -> sign(Message#{ <<"path">> => Path }, Opts);
+        false -> sign(Message, Opts)
+    end.
+
+%% @doc The `tunnel-paid-peers' list. A value that is not a list, or a message
+%% that is not an ordered list, lists no peer, so the worker keeps registering.
+paid_peers(Opts) ->
+    case hb_opts:get(tunnel_paid_peers, [], Opts) of
+        Peers when is_list(Peers); is_map(Peers) ->
+            try hb_util:message_to_ordered_list(Peers, Opts)
+            catch _:_ -> []
+            end;
+        _ -> []
+    end.
 
 %% @doc If the only commitments of a reply sign its hashpath, add its unsigned
 %% commitment, over its keys other than `hashpath', as the origin's HTTP server
@@ -421,6 +467,14 @@ response_timeout(Base, Req, Opts) ->
     Limit = integer(hb_opts:get(tunnel_response_timeout, 300_000, Opts)),
     shorter(timeout(tunnel_response_timeout, 300_000, Base, Req, Opts), Limit).
 
+%% @doc Bound a registration's wait by the broker's own
+%% `tunnel-register-timeout', as `response_timeout/3' bounds a call. Metering
+%% charges a wait when it ends, so a worker's `infinity', or a wait past the
+%% limit, becomes the limit.
+register_timeout(Control, Opts) ->
+    Limit = integer(hb_opts:get(tunnel_register_timeout, 45_000, Opts)),
+    shorter(timeout(tunnel_register_timeout, 45_000, #{}, Control, Opts), Limit).
+
 %% @doc Return the shorter of a request's wait and the node's limit, treating
 %% `infinity' as the longer. An invalid wait passes through for the broker to
 %% refuse.
@@ -515,10 +569,11 @@ client(Peer, Address, Stop, Reply, Opts) ->
                 end,
             case Reply of
                 none ->
+                    RegisterPath = <<"/~tunnel@1.0/register">>,
                     hb_http:post(
                         Peer,
-                        <<"/~tunnel@1.0/register">>,
-                        sign(Registration, Current),
+                        RegisterPath,
+                        sign_control(Peer, RegisterPath, Registration, Current),
                         HTTPOpts
                     );
                 {ok, #{ <<"status">> := 204 }} -> none;
@@ -552,8 +607,10 @@ client(Peer, Address, Stop, Reply, Opts) ->
                             hb_maps:get(<<"request">>, Control, none, Current),
                             node_opts(Current)
                         ),
+                    ResponsePath = <<"/~tunnel@1.0/response">>,
                     Envelope =
-                        sign(
+                        sign_control(
+                            Peer, ResponsePath,
                             Registration#{
                                 <<"tunnel-request-id">> => ID,
                                 <<"result-status">> => Status,
@@ -575,7 +632,7 @@ client(Peer, Address, Stop, Reply, Opts) ->
                     case
                         hb_http:post(
                             Peer,
-                            <<"/~tunnel@1.0/response">>,
+                            ResponsePath,
                             Envelope,
                             ResponseOpts
                         )
@@ -690,3 +747,85 @@ denied() ->
         <<"status">> => 403,
         <<"body">> => <<"Tunnel control signature required.">>
     }}.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+paid_peer_control_paths_test() ->
+    Peer = <<"https://relay.example">>,
+    Other = <<"https://other.example">>,
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new() },
+    PaidOpts = Opts#{ <<"tunnel-paid-peers">> => [Peer] },
+    lists:foreach(
+        fun(Path) ->
+            Msg = #{ <<"address">> => hb_opts:address(Opts) },
+            lists:foreach(
+                fun({URL, Node, Expected}) ->
+                    Signed = sign_control(URL, Path, Msg, Node),
+                    [Signer] = hb_message:signers(Signed, Node),
+                    Keys = hb_message:committed(
+                        Signed, #{ <<"committers">> => [Signer] }, Node
+                    ),
+                    ?assertEqual(Expected, lists:member(<<"path">>, Keys)),
+                    ?assertEqual(Expected, maps:get(<<"path">>, Signed, none) =:= Path)
+                end,
+                [{Peer, Opts, false}, {Other, PaidOpts, false}, {Peer, PaidOpts, true}]
+            )
+        end,
+        [<<"/~tunnel@1.0/register">>, <<"/~tunnel@1.0/response">>]
+    ).
+
+own_address_test() ->
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new() },
+    Signer = hb_opts:address(Opts),
+    Other = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Control = #{ <<"tunnel-request-id">> => <<"1">> },
+    ?assertEqual(ok, own_address(Signer, sign(Control, Opts), Opts)),
+    ?assertEqual(
+        ok,
+        own_address(Signer, sign(Control#{ <<"address">> => Signer }, Opts), Opts)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 403 }},
+        own_address(Signer, sign(Control#{ <<"address">> => Other }, Opts), Opts)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 403 }},
+        own_address(Signer, (sign(Control, Opts))#{ <<"address">> => Other }, Opts)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 403 }},
+        own_address(
+            Signer,
+            #{ <<"priv">> => #{ <<"http-request">> => #{ <<"address">> => Other } } },
+            Opts
+        )
+    ).
+
+paid_peers_test() ->
+    Peer = <<"https://relay.example">>,
+    Peers = fun(Value) -> paid_peers(#{ <<"tunnel-paid-peers">> => Value }) end,
+    ?assertEqual([], paid_peers(#{})),
+    ?assertEqual([Peer], Peers([Peer])),
+    ?assertEqual([Peer], Peers(#{ <<"1">> => Peer })),
+    ?assertEqual([], Peers(Peer)),
+    ?assertEqual([], Peers(true)),
+    ?assertEqual([], Peers(#{ <<"peer">> => Peer })),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"tunnel-paid-peers">> => Peer },
+    Signed = sign_control(Peer, <<"/~tunnel@1.0/register">>, #{ <<"a">> => <<"b">> }, Opts),
+    ?assertEqual(none, maps:get(<<"path">>, Signed, none)).
+
+register_timeout_test() ->
+    Limited = #{ <<"tunnel-register-timeout">> => 1_000 },
+    Wait = fun(Asked, Opts) -> register_timeout(#{ <<"tunnel-timeout">> => Asked }, Opts) end,
+    ?assertEqual(1_000, Wait(<<"infinity">>, Limited)),
+    ?assertEqual(1_000, Wait(600_000, Limited)),
+    ?assertEqual(500, Wait(500, Limited)),
+    ?assertEqual(1_000, register_timeout(#{}, Limited)),
+    ?assertEqual(45_000, Wait(<<"infinity">>, #{})),
+    ?assertEqual(
+        600_000,
+        Wait(600_000, #{ <<"tunnel-register-timeout">> => <<"infinity">> })
+    ),
+    ?assertEqual(invalid, Wait(<<"soon">>, Limited)).
+-endif.
