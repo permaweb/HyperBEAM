@@ -53,7 +53,7 @@ read(BaseStoreOpts, #{ <<"read">> := Key }, NodeOpts) ->
                             {error, not_found};
                         {ok, Message} ->
                             ?event({read_found, {key, ID}}),
-                            hb_store_remote_node:maybe_cache(StoreOpts, Message),
+                            hb_store_remote_node:maybe_cache(ReadOpts, Message),
                             extract_path_value(Message, Rest, ReadOpts)
                     catch Class:Reason:Stacktrace ->
                         ?event(

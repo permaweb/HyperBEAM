@@ -394,7 +394,7 @@ setup_test_env() ->
     Msg2 = hb_message:commit(#{ <<"body">> => <<"test-2">> }, Opts0),
     Msg3 = hb_message:commit(#{ <<"body">> => <<"test-3">> }, Opts0),
     SignedID1 = hb_message:id(Msg1, signed, Opts0),
-    {ok, _UnsignedID1} = hb_cache:write(Msg1, Opts0),
+    {ok, UnsignedID1} = hb_cache:write(Msg1, Opts0),
     {ok, UnsignedID2} = hb_cache:write(Msg2, Opts0),
     {ok, UnsignedID3} = hb_cache:write(Msg3, Opts0),
     Blacklist =
@@ -416,6 +416,7 @@ setup_test_env() ->
     {ok, #{
         opts => Opts0,
         signed1=> SignedID1,
+        unsigned1 => UnsignedID1,
         unsigned2=> UnsignedID2,
         unsigned3 => UnsignedID3,
         blacklist => BlacklistID
@@ -582,6 +583,56 @@ routed_request_test() ->
             <<"/~meta@1.0/info/address?ref=", SignedID1/binary>>,
             Opts1
         )
+    ).
+
+%% @doc A refused read is not cached.
+refused_read_not_cached_test() ->
+    {ok, #{
+        opts := Opts0,
+        signed1 := SignedID1,
+        unsigned1 := UnsignedID1,
+        unsigned3 := UnsignedID3,
+        blacklist := BlacklistID
+    }} = setup_test_env(),
+    Origin = hb_http_server:start_node(Opts0#{ <<"on">> => #{} }),
+    Local = hb_test_utils:test_store(),
+    Opts = #{
+        <<"priv-wallet">> => ar_wallet:new(),
+        <<"store">> =>
+            [
+                Local,
+                #{
+                    <<"store-module">> => hb_store_remote_node,
+                    <<"node">> => Origin,
+                    <<"local-store">> => [Local]
+                }
+            ],
+        <<"blacklist-providers">> => [BlacklistID],
+        <<"on">> =>
+            #{
+                <<"request">> =>
+                    [
+                        #{ <<"device">> => <<"manifest@1.0">> },
+                        #{ <<"device">> => <<"blacklist@1.0">> }
+                    ]
+            }
+    },
+    Node = hb_http_server:start_node(Opts),
+    ?assertMatch(
+        {ok, <<"test-3">>},
+        hb_http:get(Node, <<"/", UnsignedID3/binary, "/body">>, Opts)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 451 }},
+        hb_http:get(Node, SignedID1, Opts)
+    ),
+    ?assertMatch(
+        {ok, _},
+        hb_cache:read(UnsignedID3, #{ <<"store">> => [Local] })
+    ),
+    ?assertMatch(
+        {error, not_found},
+        hb_cache:read(UnsignedID1, #{ <<"store">> => [Local] })
     ).
 
 %% @doc Ensure that the default provider does not block any requests.
