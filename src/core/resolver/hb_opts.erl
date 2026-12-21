@@ -167,6 +167,10 @@
         <<"lua-scripts">> => {"LUA_SCRIPTS", "scripts"},
         <<"lua-tests">> =>
             {"LUA_TESTS", fun lua_tests_from_env/1, tests},
+        <<"lua-max-heap">> =>
+            {"LUA_MAX_HEAP", fun hb_util:int/1, "1073741824"},
+        <<"lua-timeout">> =>
+            {"LUA_TIMEOUT", fun hb_util:int/1, "300000"},
         <<"default-index">> =>
             {
                 "HB_INDEX",
