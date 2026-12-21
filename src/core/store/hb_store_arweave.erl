@@ -208,7 +208,7 @@ do_read(StoreOpts, ID, Opts) ->
             case Loaded of
                 {ok, Message} ->
                     keep_offset(StoreOpts, ID, CodecName, StartOffset, Length),
-                    hb_store_remote_node:maybe_cache(StoreOpts, Message),
+                    hb_store_remote_node:maybe_cache(Opts, Message),
                     ?event(
                         arweave_offsets,
                         {read_ok,

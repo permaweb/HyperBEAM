@@ -172,7 +172,11 @@ maybe_cache(StoreOpts, Data) ->
             false ->
                 skipped;
             Store ->
-                case hb_cache:write(Data, #{ <<"store">> => Store }) of
+                case not is_blacklisted(Data, StoreOpts) andalso
+                        hb_cache:write(Data, #{ <<"store">> => Store }) of
+                    false ->
+                        ?event(store_remote_node, blacklisted_not_cached),
+                        skipped;
                     {ok, _RootPath} ->
                         ?event(store_remote_node, cached_received),
                         ok;
@@ -185,6 +189,22 @@ maybe_cache(StoreOpts, Data) ->
     catch _:_ ->
         ignored
     end.
+
+is_blacklisted(#{ <<"commitments">> := Commitments }, Opts)
+        when is_map(Commitments) ->
+    {ok, Blocked} =
+        hb_ao:raw(
+            <<"blacklist@1.0">>,
+            #{},
+            #{
+                <<"path">> => <<"query">>,
+                <<"query">> => hb_maps:keys(Commitments, Opts)
+            },
+            Opts
+        ),
+    Blocked =/= [];
+is_blacklisted(_Data, _Opts) ->
+    false.
 
 %% @doc Read local store cached value. Maintains the `Opts` for the recursive
 %% `hb_cache:read` call, but uses the `StoreOpts` as the source of the
