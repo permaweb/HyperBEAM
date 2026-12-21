@@ -236,12 +236,14 @@ simple_blocks_query_test_parallel() ->
     ).
 
 block_by_height_query_test_parallel() ->
+    BlockStore = hb_test_utils:test_store(),
     Opts =
         #{
             <<"priv-wallet">> => ar_wallet:new(),
             <<"store">> => [hb_test_utils:test_store()],
-            <<"arweave-block-store">> => hb_test_utils:test_store(),
+            <<"arweave-block-store">> => BlockStore,
             <<"arweave-index-blocks">> => true,
+            <<"arweave-memoize-block-heights">> => true,
             <<"query-arweave-remote-block-ranges">> => false
         },
     Node = hb_http_server:start_node(Opts),
@@ -249,6 +251,10 @@ block_by_height_query_test_parallel() ->
     ?assertEqual([], hb_cache:list_numbered(<<"~arweave@2.9/block/height">>, Opts)),
     ?assertEqual([1745749, 1745750], lists:sort(hb_util:ok(
         hb_ao:resolve(<<"~arweave@2.9/block-heights">>, Opts)))),
+    ?assertMatch(
+        {ok, [_, _]},
+        hb_store:list(BlockStore, <<"~arweave@2.9/cached-block-ranges">>, Opts)
+    ),
     Query =
         <<"""
             query {
@@ -366,6 +372,118 @@ block_by_height_query_test_parallel() ->
             #{ <<"sort">> => <<"INGESTED_AT_ASC">> }
         ]
     ).
+
+%% @doc Count height scans on cold and warm pages with each cache setting.
+cached_block_ranges_test_() ->
+    Flag = <<"arweave-memoize-block-heights">>,
+    Modes = [{#{}, 1}, {#{Flag => false}, 1}, {#{Flag => true}, 0}],
+    [
+        {timeout, 120, fun() -> cached_block_ranges(Options, WarmScans) end}
+    ||
+        {Options, WarmScans} <- Modes
+    ].
+
+%% @doc Resolve legacy height aliases across shared ends and header replacement.
+cached_block_ranges(Options, WarmScans) ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Blocks = hb_test_utils:test_store(hb_store_lmdb),
+    BlockOpts = #{ <<"store">> => [Blocks] },
+    Opts =
+        Options#{
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"store">> => [Store],
+            <<"arweave-block-store">> => [Blocks],
+            <<"match-index">> =>
+                [Store#{ <<"from-list">> => <<"~match@1.0/entries">> }],
+            <<"query-arweave-remote-block-ranges">> => false
+        },
+    [FirstTX, BoundaryTX, MovedTX] =
+        [write_range_tx(Offset, Opts) || Offset <- [5, 10, 15]],
+    write_legacy_header(1, 10, 10, [FirstTX], BlockOpts),
+    write_legacy_header(2, 10, 0, [BoundaryTX], BlockOpts),
+    write_legacy_header(3, 30, 20, [MovedTX], BlockOpts),
+    Expected = #{ FirstTX => 1, BoundaryTX => 2, MovedTX => 3 },
+    Node = hb_http_server:start_node(Opts),
+    Trace = {hb_cache, list_numbered, 2},
+    Hints = <<"~arweave@2.9/cached-block-ranges">>,
+    try
+        1 = erlang:trace_pattern(Trace, true, [call_count]),
+        Check =
+            fun(Heights, Scans) ->
+                {call_count, Before} = erlang:trace_info(Trace, call_count),
+                ?assertEqual(Heights, range_query_heights(Node, Opts)),
+                {call_count, After} = erlang:trace_info(Trace, call_count),
+                ?assertEqual(Scans, After - Before)
+            end,
+        Check(Expected, 1),
+        Check(Expected, WarmScans),
+        write_legacy_header(3, 12, 2, [], BlockOpts),
+        Check(Expected#{ MovedTX := null }, 1),
+        write_legacy_header(4, 40, 28, [MovedTX], BlockOpts),
+        Moved = Expected#{ MovedTX := 4 },
+        Check(Moved, 1),
+        Check(Moved, WarmScans),
+        case WarmScans of
+            1 -> ?assertEqual({error, not_found}, hb_store:list(Hints, BlockOpts));
+            0 ->
+                % Disable hints on the running node with its populated store.
+                {ok, Rows = [_ | _]} = hb_store:list(Hints, BlockOpts),
+                {ok, _} = hb_http_server:set_opts(
+                    #{ <<"arweave-memoize-block-heights">> => false },
+                    hb_http_server:get_opts()
+                ),
+                Check(Moved, 1),
+                write_legacy_header(4, 45, 33, [MovedTX], BlockOpts),
+                Check(Moved, 1),
+                ?assertEqual({ok, Rows}, hb_store:list(Hints, BlockOpts))
+        end,
+        ?assertEqual({ok, []}, hb_ao:resolve(<<"~arweave@2.9/blocks">>, Opts))
+    after
+        erlang:trace_pattern(Trace, false, [call_count]),
+        cowboy:stop_listener(hb_opts:address(Opts)),
+        hb_store:stop(Blocks),
+        hb_store:stop(Store)
+    end.
+
+%% @doc Seed a cached header and height alias without adding an index row.
+write_legacy_header(Height, End, Size, TXs, Opts) ->
+    Block = #{
+        <<"height">> => Height,
+        <<"weave-size">> => End,
+        <<"block-size">> => Size,
+        <<"txs">> => TXs
+    },
+    {ok, ID} = hb_cache:write(Block, Opts),
+    Path = hb_path:to_binary([<<"~arweave@2.9/block/height">>, Height]),
+    ok = hb_cache:link(ID, Path, Opts).
+
+%% @doc Index a signed L1 transaction at the given weave offset.
+write_range_tx(Offset, Opts) ->
+    Msg = hb_message:commit(
+        #{ <<"type">> => <<"Probe">>, <<"probe">> => hb_util:bin(Offset) },
+        Opts, <<"tx@1.0">>
+    ),
+    WithOffset = hb_private:set(Msg, <<"offset">>, Offset, Opts),
+    {ok, _} = hb_cache:write(WithOffset, Opts),
+    hb_message:id(Msg, signed, Opts).
+
+%% @doc Return the block height or null for each transaction on the page.
+range_query_heights(Node, Opts) ->
+    Query = <<"""
+        query {
+            transactions(tags: [{name: "type", values: ["Probe"]}]) {
+                edges { node { id block { height } } }
+            }
+        }
+    """>>,
+    Res = post_graphql(Node, Query, #{}, #{}, Opts),
+    ?assertEqual([], maps:get(<<"errors">>, Res, [])),
+    maps:from_list([
+        {ID, case Block of null -> null; #{ <<"height">> := H } -> H end}
+    ||
+        #{ <<"node">> := #{ <<"id">> := ID, <<"block">> := Block }} <-
+            transaction_edges(Res, Opts)
+    ]).
 
 simple_ans104_query_test_parallel() ->
     Opts =
