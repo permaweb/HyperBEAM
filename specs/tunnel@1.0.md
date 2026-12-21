@@ -92,9 +92,7 @@ may have executed the request; the tunnel never retries application work.
   | `tunnel-host` | none | The only parent domain of tunnel hosts. |
   | `tunnel-register-timeout` | `45000` | Wait of a registration, in ms. |
   | `tunnel-response-timeout` | `300000` | Wait of a caller, in ms. |
-  | `tunnel-retry-time` | `1000` | Pause of a worker after a failure, in ms. |
-  | `tunnel-refusal-retry-time` | `30000` | First pause after a refused registration, in ms. |
-  | `tunnel-refusal-retry-max` | `300000` | Longest pause after a refused registration, in ms. |
+  | `tunnel-retry-time` | `1000`, or `30000` after a refused registration | Pause of a worker after a failure, in ms. A set value applies to both. |
   | `tunnel-max-workers` | `32` | Largest `workers` of one `connect`. |
   | `tunnel-max-client-workers` | `32` | Workers of the node, retiring included. |
   | `tunnel-client-retire-timeout` | `300000` | Deadline of a retiring worker. |
@@ -221,11 +219,6 @@ may have executed the request; the tunnel never retries application work.
   | `open-client-pools` | Pools that this node runs. |
   | `open-client-workers` | Workers of those pools that are not retiring. |
   | `retiring-client-workers` | Workers that stop after their current work. |
-  | `client-pools` | One message per pool, ordered by `peer`, with `peer` and, once a worker has registered, `last-registration-status` and `last-registration-time`. |
-
-  `last-registration-status` is the HTTP status of the broker's reply to the
-  pool's last registration, or `unreachable` if the broker gave no reply.
-  `last-registration-time` is when the worker read it, in ms since the epoch.
 
 ### `connect` — start, resize or stop a pool
 
@@ -281,12 +274,8 @@ may have executed the request; the tunnel never retries application work.
      twice and three times that. A post that gets any other reply is not made
      again: a 404 after a failed post means that the broker delivered the
      response.
-  5. After a registration that the broker refuses with a 4xx, wait
-     `tunnel-refusal-retry-time` ms, then twice as long after each further
-     refusal, up to `tunnel-refusal-retry-max` ms, and continue. A registration
-     that the broker accepts ends the refusal waits. After any other failure,
-     wait `tunnel-retry-time` ms and continue. A worker that is retired while
-     it waits stops.
+  5. After any failure, wait `tunnel-retry-time` ms and continue. Its default is
+     longer after a registration that the broker refuses with a 4xx.
 
   A worker that ends for any other reason than retirement is replaced after
   1000 ms. The request that it was executing is not dispatched again.

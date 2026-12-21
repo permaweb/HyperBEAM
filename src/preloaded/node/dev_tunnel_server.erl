@@ -5,7 +5,7 @@
 -module(dev_tunnel_server).
 
 -export([register/3, call/5, response/4, connect/7, status/1, stop/1]).
--export([connected/2, registration/2]).
+-export([connected/2]).
 
 -include("include/hb.hrl").
 
@@ -23,8 +23,7 @@
     dispatched = #{},
     pools = #{},
     workers = #{},
-    recent = #{},
-    registrations = #{}
+    recent = #{}
 }).
 
 %% @doc Wait for one request addressed to the registering node.
@@ -83,17 +82,6 @@ connect(Key, Peer, Address, Workers, MaxWorkers, RetireTimeout, StartFun) ->
 %% @doc Return waiting, dispatched, and owned-worker counts for this node.
 status(Key) ->
     server_call(Key, status).
-
-%% @doc Record the status of the calling worker's last registration for its
-%% pool, without waiting for the broker.
-registration(Key, Status) ->
-    case hb_name:lookup({?MODULE, Key}) of
-        undefined -> ok;
-        PID ->
-            PID !
-                {registration, self(), Status, os:system_time(millisecond)},
-            ok
-    end.
 
 %% @doc Stop this node's broker and all workers that it owns.
 stop(Key) ->
@@ -162,17 +150,6 @@ loop(State) ->
         {'$gen_call', From, status} ->
             gen_server:reply(From, {ok, status_message(State)}),
             loop(State);
-        {registration, PID, Status, Time} ->
-            case maps:find(PID, State#state.workers) of
-                {ok, #worker{ pool = Pool }}
-                        when is_map_key(Pool, State#state.pools) ->
-                    loop(State#state{
-                        registrations = (State#state.registrations)#{
-                            Pool => {Status, Time}
-                        }
-                    });
-                _ -> loop(State)
-            end;
         {'$gen_call', From, stop} ->
             shutdown(State),
             hb_name:unregister(State#state.name),
@@ -426,19 +403,12 @@ resize_pool(Key = {Peer, Address}, Count, Max, Retire, StartFun, State) ->
                 <<"body">> => <<"Tunnel client worker limit exceeded.">>
             }}, State};
         true ->
-            WithPool =
+            Pools =
                 case Count of
-                    0 ->
-                        State#state{
-                            pools = maps:remove(Key, State#state.pools),
-                            registrations =
-                                maps:remove(Key, State#state.registrations)
-                        };
-                    _ ->
-                        State#state{
-                            pools = (State#state.pools)#{ Key => StartFun }
-                        }
+                    0 -> maps:remove(Key, State#state.pools);
+                    _ -> (State#state.pools)#{ Key => StartFun }
                 end,
+            WithPool = State#state{ pools = Pools },
             Shrunk =
                 lists:foldl(
                     fun(PID, Acc) -> retire_worker(PID, Retire, Acc) end,
@@ -538,27 +508,7 @@ status_message(State) ->
         <<"dispatched-requests">> => map_size(State#state.dispatched),
         <<"open-client-pools">> => map_size(State#state.pools),
         <<"open-client-workers">> => map_size(State#state.workers) - Retiring,
-        <<"retiring-client-workers">> => Retiring,
-        <<"client-pools">> =>
-            [
-                pool_status(
-                    Peer,
-                    maps:get(Pool, State#state.registrations, none)
-                )
-            ||
-                Pool = {Peer, _Address} <-
-                    lists:sort(maps:keys(State#state.pools))
-            ]
-    }.
-
-%% @doc Report a pool's peer, and the status and time (ms since the epoch) of
-%% the last registration that one of its workers made.
-pool_status(Peer, none) -> #{ <<"peer">> => Peer };
-pool_status(Peer, {Status, Time}) ->
-    #{
-        <<"peer">> => Peer,
-        <<"last-registration-status">> => Status,
-        <<"last-registration-time">> => Time
+        <<"retiring-client-workers">> => Retiring
     }.
 
 %% @doc Count the waiting entries of a type for each address.
