@@ -577,13 +577,15 @@ compile_archive(
         ],
     hb_device_archive:create(Compiled, PrivFiles).
 
-%% @doc Compile one source module into its generated module name.
+%% @doc Compile one source module into its generated module name. The
+%% `deterministic' option keeps the build machine's paths out of the BEAM.
 compile_module(Old, Path, RenameMap, IncludeDirs, Opts) ->
     New = maps:get(Old, RenameMap),
     CompileOpts =
         [
             binary,
             debug_info,
+            deterministic,
             return_errors,
             return_warnings,
             nowarn_unused_function,
