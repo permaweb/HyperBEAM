@@ -397,7 +397,18 @@ archive_contains_ebin_and_priv_entries_test() ->
         ByPath
     )),
     ?assertEqual(<<"#!/bin/sh\n">>, maps:get(<<"priv/bin/tool">>, ByPath)),
-    ?assertEqual(<<"fixture-data">>, maps:get(<<"priv/share/data">>, ByPath)).
+    ?assertEqual(<<"fixture-data">>, maps:get(<<"priv/share/data">>, ByPath)),
+    % No module records an absolute path of the machine that packaged it.
+    ?assertEqual(
+        [],
+        [
+            Recorded
+        ||
+            {<<"ebin/", _/binary>>, Beam} <- maps:to_list(ByPath),
+            Recorded <- recorded_paths(Beam),
+            filename:pathtype(Recorded) =:= absolute
+        ]
+    ).
 
 derived_implements_uses_module_name_test() ->
     Dir = test_fixture_dir(),
@@ -477,3 +488,12 @@ package_for_test(Group) ->
 %% Load an archive exactly as the runtime does (sans signature checks).
 load_pkg_archive(Pkg) ->
     ok = hb_device_archive:load(maps:get(archive, Pkg)).
+
+%% The paths a BEAM records: the source and include dirs in its compile
+%% info, the include dirs in its debug info, and its `-file' attributes.
+recorded_paths(Beam) ->
+    {ok, {_, [{compile_info, Info}, {debug_info, {_, _, {Forms, Debug}}}]}} =
+        beam_lib:chunks(Beam, [compile_info, debug_info]),
+    [Source || {source, Source} <- Info]
+        ++ [Dir || {i, Dir} <- proplists:get_value(options, Info, []) ++ Debug]
+        ++ [File || {attribute, _, file, {File, _}} <- Forms].
