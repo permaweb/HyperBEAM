@@ -38,7 +38,12 @@
     {['_G', os, time], <<"sandboxed">>}
 ]).
 
-%% @doc All keys that are not directly available in the base message are 
+%%% The smallest heap, in words, that `lua-max-heap' maps to: `max_heap_size'
+%%% below the BEAM's minimum process heap is rejected, so a lower setting is
+%%% raised to this floor.
+-define(MIN_LUA_HEAP_WORDS, 1024).
+
+%% @doc All keys that are not directly available in the base message are
 %% resolved by calling the Lua function in the module of the same name.
 %% Additionally, we exclude the `keys', `set', `encode' and `decode' functions
 %% which are `message@1.0' core functions, and Lua public utility functions.
@@ -101,7 +106,7 @@ device_info(Base) ->
     #{ _ => _ }
 ) -> {ok, #{ _ => _ }} | {error, _}.
 init(Base, Req, Opts) ->
-    ensure_initialized(Base, Req, Opts).
+    bounded(fun() -> ensure_initialized(Base, Req, Opts) end, Opts).
 
 %% @doc Initialize the Lua VM if it is not already initialized. Optionally takes
 %% the script as a  Binary string. If not provided, the module will be loaded
@@ -238,32 +243,8 @@ initialize(Base, Modules, Opts) ->
     % `sandbox', but cannot lift these.
     State0 = create_state(Base, Opts),
     % Load each script into the Lua state.
-    State1 =
-        lists:foldl(
-            fun({ModuleID, ModuleBin}, StateIn) ->
-                ?event(
-                    debug_lua,
-                    {loading_module,
-                        {module_id, ModuleID},
-                        {module_bin, ModuleBin}
-                    },
-                    Opts
-                ),
-                {ok, _, StateOut} =
-                    luerl:do_dec(
-                        ModuleBin,
-                        [
-                            {name, hb_util:list(ModuleID)},
-                            {file, hb_util:list(ModuleID)}
-                        ],
-                        StateIn
-                    ),
-                StateOut
-            end,
-            State0,
-            Modules
-        ),
-    % Apply any additional sandboxing requested by the message after module load.
+    State1 = load_module_states(Modules, State0, Opts),
+    % Apply any additional sandboxing the message requests after module load.
     State2 =
         case hb_maps:get(<<"sandbox">>, Base, false, Opts) of
             false -> State1;
@@ -276,6 +257,26 @@ initialize(Base, Modules, Opts) ->
     {ok, State3} = dev_lua_lib:install(Base, State2, Opts),
     % Return the base message with the state added to it.
     {ok, hb_private:set(Base, <<"state">>, State3, Opts)}.
+
+%% @doc Load each module into the Lua state in order.
+load_module_states([], State, _Opts) ->
+    State;
+load_module_states([{ModuleID, ModuleBin} | Rest], StateIn, Opts) ->
+    ?event(
+        debug_lua,
+        {loading_module, {module_id, ModuleID}, {module_bin, ModuleBin}},
+        Opts
+    ),
+    {ok, _, StateOut} =
+        luerl:do_dec(
+            ModuleBin,
+            [
+                {name, hb_util:list(ModuleID)},
+                {file, hb_util:list(ModuleID)}
+            ],
+            StateIn
+        ),
+    load_module_states(Rest, StateOut, Opts).
 
 %% @doc Create a Lua state with no modules, in the node's minimum sandbox and
 %% the sandbox that `requires-determinism' asks for.
@@ -302,22 +303,27 @@ functions(Base, _Req, Opts) ->
         not_found ->
             {error, not_found};
         State ->
-            {ok, [Res], _S2} =
-                luerl:do_dec(
-                    <<
-                        """
-                        local __tests = {}
-                        for k, v in pairs(_G) do
-                            if type(v) == "function" then
-                                table.insert(__tests, k)
-                            end
-                        end
-                        return __tests
-                        """
-                    >>,
-                    State
-                ),
-            {ok, hb_util:message_to_ordered_list(decode(Res, Opts))}
+            bounded(
+                fun() ->
+                    {ok, [Res], _S2} =
+                        luerl:do_dec(
+                            <<
+                                """
+                                local __tests = {}
+                                for k, v in pairs(_G) do
+                                    if type(v) == "function" then
+                                        table.insert(__tests, k)
+                                    end
+                                end
+                                return __tests
+                                """
+                            >>,
+                            State
+                        ),
+                    {ok, hb_util:message_to_ordered_list(decode(Res, Opts))}
+                end,
+                Opts
+            )
     end.
 
 %% @doc Sandbox (render inoperable) a set of Lua functions. Each function is
@@ -336,6 +342,41 @@ sandbox(State, [Path | Rest], Opts) ->
     {ok, NextState} = luerl:set_table_keys_dec(Path, <<"sandboxed">>, State),
     sandbox(NextState, Rest, Opts).
 
+%% @doc Run `Fun' under the node's `lua-max-heap' and `lua-timeout', killing the
+%% process if either is exceeded. `infinity' lifts a bound.
+bounded(Fun, Opts) ->
+    HeapWords = heap_words(hb_opts:get(<<"lua-max-heap">>, infinity, Opts)),
+    Timer = deadline(hb_opts:get(<<"lua-timeout">>, infinity, Opts)),
+    Old =
+        process_flag(max_heap_size, #{
+            size => HeapWords,
+            kill => true,
+            error_logger => false,
+            include_shared_binaries => true
+        }),
+    try
+        Fun()
+    after
+        cancel(Timer),
+        process_flag(max_heap_size, Old)
+    end.
+
+%% @doc Arm a kill timer at the deadline, or none for `infinity'.
+deadline(infinity) -> undefined;
+deadline(Ms) ->
+    {ok, TRef} = timer:kill_after(Ms),
+    TRef.
+
+cancel(undefined) -> ok;
+cancel(TRef) ->
+    timer:cancel(TRef),
+    ok.
+
+%% @doc Byte limit to `max_heap_size' words; `infinity' is `0' (no limit).
+heap_words(infinity) -> 0;
+heap_words(Bytes) when is_integer(Bytes) ->
+    max(Bytes div erlang:system_info(wordsize), ?MIN_LUA_HEAP_WORDS).
+
 %% @doc Call the Lua script with the given arguments, returning the status
 %% and result that the Lua function returns. A key with no function in the
 %% script is not found.
@@ -347,33 +388,41 @@ sandbox(State, [Path | Rest], Opts) ->
 ) -> {atom(), _}.
 compute(Key, RawBase, RawReq, Opts) ->
     ?event(debug_lua, compute_called),
-    Req = 
+    Req =
         hb_cache:read_all_commitments(
             RawReq,
             Opts
         ),
-    {ok, Base} = ensure_initialized(RawBase, Req, Opts),
-    ?event(debug_lua, ensure_initialized_done),
-    % Get the state from the base message's private element.
-    OldPriv = #{ <<"state">> := State } = hb_private:from_message(Base),
-    % TODO: looks like the script is injected in multiple places, does the 
-    % script need to be passed?
-    % Get the Lua function to call from the base message.
-    Function =
-        hb_ao:get_first(
-            [
-                {Req, <<"body/function">>},
-                {Req, <<"function">>},
-                {{as, <<"message@1.0">>, Base}, <<"function">>}
-            ],
-            Key,
-            Opts#{ <<"hashpath">> => ignore }
-        ),
-    ?event(debug_lua, function_found),
-    case luerl:get_table_keys_dec([Function], State) of
-        {ok, nil, _} -> {error, not_found};
-        _ -> call_function(Function, Base, Req, OldPriv, State, Opts)
-    end.
+    bounded(
+        fun() ->
+            begin
+                {ok, Base} = ensure_initialized(RawBase, Req, Opts),
+                ?event(debug_lua, ensure_initialized_done),
+                % Get the state from the base message's private element.
+                OldPriv = #{ <<"state">> := State } =
+                    hb_private:from_message(Base),
+                % TODO: looks like the script is injected in multiple places,
+                % does the script need to be passed?
+                % Get the Lua function to call from the base message.
+                Function =
+                    hb_ao:get_first(
+                        [
+                            {Req, <<"body/function">>},
+                            {Req, <<"function">>},
+                            {{as, <<"message@1.0">>, Base}, <<"function">>}
+                        ],
+                        Key,
+                        Opts#{ <<"hashpath">> => ignore }
+                    ),
+                ?event(debug_lua, function_found),
+                case luerl:get_table_keys_dec([Function], State) of
+                    {ok, nil, _} -> {error, not_found};
+                    _ -> call_function(Function, Base, Req, OldPriv, State, Opts)
+                end
+            end
+        end,
+        Opts
+    ).
 
 %% @doc Call a function of the Lua state with the parameters that the request
 %% or the base gives, or else with the base and the request.
@@ -525,12 +574,24 @@ normalize(Base, _Req, RawOpts) ->
             case SerializedState of
                 not_found -> throw({error, no_lua_state_snapshot_found});
                 State ->
-                    ExternalizedState = decode_snapshot(State, Base, Opts),
-                    InternalizedState = luerl:internalize(ExternalizedState),
-                    ?event(snapshot, loaded_state_from_snapshot),
-                    {ok, LibState} =
-                        dev_lua_lib:reinstall(Base, InternalizedState, Opts),
-                    {ok, hb_private:set(Base, <<"state">>, LibState, Opts)}
+                    bounded(
+                        fun() ->
+                            ExternalizedState =
+                                decode_snapshot(State, Base, Opts),
+                            InternalizedState =
+                                luerl:internalize(ExternalizedState),
+                            ?event(snapshot, loaded_state_from_snapshot),
+                            {ok, LibState} =
+                                dev_lua_lib:reinstall(
+                                    Base, InternalizedState, Opts
+                                ),
+                            {ok,
+                                hb_private:set(
+                                    Base, <<"state">>, LibState, Opts
+                                )}
+                        end,
+                        Opts
+                    )
             end;
         _ ->
             ?event(snapshot, state_already_initialized),
@@ -764,6 +825,71 @@ simple_invocation_test() ->
         <<"parameters">> => []
     },
     ?assertEqual(2, hb_ao:get(<<"assoctable/b">>, InlineBase, #{})).
+
+%% @doc A run over `lua-max-heap' is killed; a generous bound passes.
+resource_bound_test() ->
+    {ok, Script} = file:read_file("test/test.lua"),
+    Base = #{
+        <<"device">> => <<"lua@5.3a">>,
+        <<"module">> => #{
+            <<"content-type">> => <<"application/lua">>,
+            <<"body">> => Script
+        },
+        <<"parameters">> => []
+    },
+    ?assertEqual(
+        killed,
+        trip_reason(Base, <<"assoctable">>, #{ <<"lua-max-heap">> => 80000 })
+    ),
+    ?assertEqual(
+        normal,
+        trip_reason(Base, <<"assoctable">>, #{ <<"lua-max-heap">> => infinity })
+    ).
+
+%% @doc A run over `lua-timeout' is killed.
+lua_timeout_test() ->
+    Base = #{
+        <<"device">> => <<"lua@5.3a">>,
+        <<"content-type">> => <<"application/lua">>,
+        <<"data">> => <<"function spin() while true do end end">>,
+        <<"parameters">> => []
+    },
+    ?assertEqual(
+        killed,
+        trip_reason(Base, <<"spin">>, #{ <<"lua-timeout">> => 200 })
+    ).
+
+%% @doc The bound covers Lua run via a metamethod.
+metamethod_bound_test() ->
+    Base = #{
+        <<"device">> => <<"lua@5.3a">>,
+        <<"content-type">> => <<"application/lua">>,
+        <<"data">> =>
+            <<"setmetatable(_G, { __index = function() while true do end end })">>,
+        <<"parameters">> => []
+    },
+    ?assertEqual(
+        killed,
+        trip_reason(Base, <<"missing">>, #{ <<"lua-timeout">> => 200 })
+    ).
+
+%% @doc An ordinary error inside a bound is re-raised unchanged (the `after'
+%% only restores the heap flag, it does not swallow).
+bounded_rethrows_test() ->
+    Opts = #{ <<"lua-max-heap">> => 1073741824, <<"lua-timeout">> => infinity },
+    Before = erlang:process_info(self(), max_heap_size),
+    ?assertThrow(boom, bounded(fun() -> throw(boom) end, Opts)),
+    ?assertError(bad_thing, bounded(fun() -> error(bad_thing) end, Opts)),
+    ?assertEqual(Before, erlang:process_info(self(), max_heap_size)).
+
+%% @doc Resolve a key in a monitored process and return its exit reason.
+trip_reason(Base, Key, Opts) ->
+    {_Pid, Ref} =
+        spawn_monitor(fun() -> hb_ao:resolve(Base, Key, Opts) end),
+    receive
+        {'DOWN', Ref, process, _, Reason} -> Reason
+    after 30000 -> timeout
+    end.
 
 post_invocation_message_validation_test() ->
     {ok, Script} = file:read_file("test/test.lua"),
