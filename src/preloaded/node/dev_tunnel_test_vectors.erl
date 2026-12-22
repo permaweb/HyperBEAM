@@ -29,6 +29,7 @@ restart_test_() -> vector(fun restart/1).
 broker_isolation_test_() -> vector(fun broker_isolation/1).
 pool_resize_test_() -> vector(fun pool_resize/1).
 worker_loss_test_() -> vector(fun worker_loss/1).
+registration_refusal_test_() -> vector(fun registration_refusal/1).
 broker_restart_test_() -> vector(fun broker_restart/1).
 persisted_restart_test_() -> vector(fun persisted_restart/1).
 mixed_load_test_() -> vector(fun mixed_load/1).
@@ -366,8 +367,9 @@ parameter(Key, Base, Default, Opts) ->
     Params = hb_maps:get(<<"fixture-params">>, Base, #{}, Opts),
     hb_maps:get(Key, Raw, hb_maps:get(Key, Params, Default, Opts), Opts).
 
-%% @doc Reject each posted response while the test's `reject' flag is 1, and
-%% fail the next one with 503 when it is 2.
+%% @doc Reject each posted response while the test's `reject' flag is 1, fail
+%% the next one with 503 when it is 2, and refuse the next registration with
+%% 402, as a paid broker does to a node without credit, when it is 3.
 reject_response(_, Hook = #{<<"request">> := Raw}, Opts) ->
     Reject = hb_maps:get(<<"priv-test-reject-response">>, Opts),
     case {hb_maps:get(<<"path">>, Raw, <<>>, Opts), atomics:get(Reject, 1)} of
@@ -381,6 +383,12 @@ reject_response(_, Hook = #{<<"request">> := Raw}, Opts) ->
             {failure, #{
                 <<"status">> => 503,
                 <<"body">> => <<"Response policy failed once.">>
+            }};
+        {<<"/~tunnel@1.0/register", _/binary>>, 3} ->
+            atomics:put(Reject, 1, 0),
+            {error, #{
+                <<"status">> => 402,
+                <<"body">> => <<"Insufficient funds.">>
             }};
         _ -> {ok, Hook}
     end.
@@ -1782,6 +1790,26 @@ worker_loss(Ctx = #{broker := Broker, first := First, caller := Opts}) ->
     success(get(Ctx, First, <<"/~meta@1.0/info/address">>), Opts),
     ?assertEqual(1, writes(First)),
     drained(Ctx).
+
+%% @doc Check that a worker whose registration the broker refuses does not
+%% register again after the shorter wait that follows any other failure.
+registration_refusal(#{
+    broker := #{url := URL}, first := First, caller := Opts, reject := Reject
+}) ->
+    #{id := ID, opts := NodeOpts} = First,
+    atomics:put(Reject, 1, 3),
+    {ok, _} =
+        hb_ao:resolve(
+            #{ <<"device">> => <<"tunnel@1.0">> },
+            #{
+                <<"path">> => <<"connect">>, <<"peer">> => URL,
+                <<"workers">> => 1
+            },
+            NodeOpts
+        ),
+    await(fun() -> atomics:get(Reject, 1) =:= 0 end),
+    timer:sleep(3_000),
+    ?assertEqual(0, registered(URL, ID, Opts)).
 
 %% @doc Check that a broker that restarts releases its callers, and that
 %% workers register again.

@@ -594,7 +594,14 @@ client(Peer, Address, Stop, Reply, Opts) ->
         catch
             Class:Reason ->
                 ?event(tunnel, {client_failed, Class, Reason}),
-                timer:sleep(hb_opts:get(tunnel_retry_time, 1_000, Opts)),
+                % A broker that refuses a registration (4xx) will most likely
+                % refuse the next one, so its worker waits longer by default.
+                DefaultWait =
+                    case Reason of
+                        {'registration-failed', {error, #{}}} -> 30_000;
+                        _ -> 1_000
+                    end,
+                timer:sleep(hb_opts:get(tunnel_retry_time, DefaultWait, Opts)),
                 none
         end,
         client(Peer, Address, Stop, Next, Opts)
